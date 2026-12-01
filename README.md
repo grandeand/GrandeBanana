@@ -45,6 +45,7 @@ signed-in Google session.
 ./grandebanana draw "a red fox in a snowy forest, cinematic" --ratio 16:9 --out ~/project/fox.jpg --label project
 ./grandebanana draw "put a red saddle on the donkey, keep everything else the same" --ref donkey.jpg
 ./grandebanana draw --label project < prompt.txt
+./grandebanana draw "a red fox" --via chrome     # this one through the real page (see How it works)
 ./grandebanana status
 ```
 
@@ -54,23 +55,31 @@ signed-in Google session.
 - `--ref`: an input picture, repeatable. Use it to edit a picture or to draw from one (style, character or product
   reference). The path is on the machine the server runs on.
 - `--label`: a short name that shows in the log.
+- `--via`: `auto` (default: the library, and the real Gemini page in Chrome when the library cannot draw the
+  request), `api` (the library only) or `chrome` (the page only).
 - The prompt can also come on stdin.
-- Turkish aliases work too: `ciz`, `durum`, `--oran`, `--cikti`, `--referans`, `--etiket`, `--hizli`, `--yokla`.
+- Turkish aliases work too: `ciz`, `durum`, `--oran`, `--cikti`, `--referans`, `--etiket`, `--yol`, `--hizli`,
+  `--yokla`.
 
 The output is one JSON line:
 
 ```json
 {"ok": true, "path": "/Users/you/project/fox.jpg", "full": true, "tries": 1}
+{"ok": true, "path": "/Users/you/project/fox.jpg", "full": true, "tries": 1, "via": "chrome"}
 {"ok": false, "why": "...", "limit": true, "refused": false}
 ```
 
+- `via: "chrome"`: the library could not draw this one and the real page did (or `--via chrome` asked for it).
+  `state/log.jsonl` has `via` on every draw, and for a page drawing what the library had answered (`library`).
 - `full: false`: the full-size download failed and the 768x1376 preview was kept.
 - `limit: true`: the account's image quota is used up. The server rests for an hour
   (`GRANDEBANANA_LIMIT_REST_MINUTES`) and answers `limit` until then. Do not retry in a loop.
 - `refused: true`: Gemini declined the prompt. Rephrase it.
 
-A picture takes about 20-40 seconds. Requests that arrive together wait in the queue; the 180-second budget of
-each starts when its turn comes.
+A picture takes about 20-40 seconds. When Gemini answers the library with its error notice or not at all, the
+request is asked again (the error notice up to three times in all; an attempt that hangs is cut off after 75
+seconds, 100 with input pictures, and is not repeated) and then drawn through the real page, which takes about 30
+seconds more. At the very worst a request has 180 seconds with the library and then 170 with the page. Requests that arrive together wait in the queue; a request's time starts when its turn comes.
 
 From another machine:
 
@@ -134,13 +143,23 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
 ## How it works
 
 - `grandebanana.py serve` listens on `127.0.0.1:18820`. Nothing is exposed to the network.
-- Drawing is browserless: `gemini_web_api.py` calls the web app's own back end through gemini-webapi, with the
-  account's cookies. Each request is a fresh temporary chat, so nothing stays in the account's history.
+- Drawing is browserless first: `gemini_web_api.py` calls the web app's own back end through gemini-webapi, with
+  the account's cookies. Each request is a fresh temporary chat, so nothing stays in the account's history.
 - The picture Gemini returns in a temporary chat is a preview. The full-size file is fetched the way the web app's
   Download button does it.
-- Chrome only supplies the cookies. Copied cookies turn into a guest session after 30 minutes to a few hours; when
+- The call the library sends (`StreamGenerate`) is no longer the one Google's own page uses: since the web build of
+  2026-11-12 the page talks to `processSession`. The old call still answers, but in spells, minutes to hours long,
+  it answers "Sorry, something went wrong" / "I encountered an error ..." or hangs, while the page itself draws.
+  So every attempt is a fresh sign-in and a fresh temporary chat with a time limit of its own, the error notice and
+  a hang are asked again after a pause, and a request the library still cannot draw goes to the real page:
+  headless Chrome opens the account's profile for that one request, `gemini_web_chrome.py` switches temporary
+  chat on, attaches the input pictures, types the prompt and saves the picture with the page's own Download
+  button, and Chrome is ended again (about 30 seconds in all, about 1 GB of memory while it runs). What Gemini
+  refuses in its own words, a quota notice and a signed-out profile are not taken to the page: it would say the
+  same.
+- Chrome also supplies the cookies. Copied cookies turn into a guest session after 30 minutes to a few hours; when
   that happens, headless Chrome opens the profile for a few seconds, the fresh cookies are copied, and the request
-  is tried again. Chrome is closed the rest of the time.
+  is tried again. No Chrome stays open: one runs only while it copies cookies or draws a request.
 - Every 30 minutes the server checks the session and rotates the cookie. When the session has turned into a guest
   one, it copies fresh cookies from Chrome and checks again; the refresh counts only when that second check is
   signed in.
@@ -148,14 +167,15 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
 
 ## Chrome
 
-- The Chrome a cookie copy starts is always closed again, on every path: `Browser.close`, then SIGTERM, then
-  SIGKILL to its process group. A Chrome that was paused from outside (a memory guard sending SIGSTOP) is killed
+- The Chrome a cookie copy or a page drawing starts is always closed again, on every path: `Browser.close`, then
+  SIGTERM, then SIGKILL to its process group. (Chrome's crash reporter, a helper of a few MB in a process group of
+  its own, ends by itself within a minute or two.) A Chrome that was paused from outside (a memory guard sending SIGSTOP) is killed
   and reported as `Chrome is stopped/unresponsive (pid N ...)`, not as a sign-out.
 - A headless Chrome of this tool that is still running from earlier is closed and started afresh, never read: its
   cookies may be hours old. The server also closes one when it starts. A server that is stopped with SIGTERM in the
   middle of a cookie copy kills that copy's Chrome before it exits.
-- A Chrome that someone else has open on the profile is never closed. If it is stopped, or has no debugging port,
-  the copy fails and says so; quit that Chrome.
+- A Chrome that someone else has open on the profile is never closed, and never driven: a page drawing fails and
+  says so. If it is stopped, or has no debugging port, the cookie copy fails and says so; quit that Chrome.
 - Cookies are only ever read from a Chrome of this user that holds this profile and is itself the process
   listening on the debugging port (asked from `lsof`; when `lsof` cannot be run, that last check is skipped). If
   something else answers on the port, for example another install with the same `GRANDEBANANA_CHROME_PORT`, the
@@ -171,7 +191,9 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
   `GRANDEBANANA_CHROME` at the Chrome that signed in (a pinned copy never changes), or run `./grandebanana login`
   once with the new Chrome, check that Gemini is still signed in and quit the window, or set
   `GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE=1` to switch the guard off.
-- `login` and the cookie copy refuse to run from an SSH shell.
+- `login`, the cookie copy and the page drawing refuse to run from an SSH shell.
+- A page drawing types nothing unless the page shows a signed-in account and temporary chat is on. The page is
+  opened with `?hl=en`, so its buttons are found by their English names whatever the account's language is.
 
 ## Security
 
@@ -187,7 +209,7 @@ Requests from a web page are refused, since a page open in a browser on the same
 403 for a request with an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` that is not
 `127.0.0.1` or `localhost` (DNS rebinding; a request with no `Host` header at all is not from a browser and is let
 through); 415 for a `POST /draw` that is not `application/json`; 413 above 1 MB.
-A program that calls the HTTP endpoints itself (`POST /draw` with `{"prompt", "out", "aspect", "label", "files"}`,
+A program that calls the HTTP endpoints itself (`POST /draw` with `{"prompt", "out", "aspect", "label", "files", "via"}`,
 `GET /health`, `GET /status`) must send `Content-Type: application/json` and none of the browser headers.
 
 `GET /status` tells any local process more than `/health` does: process ids, the Chrome and output paths, the
@@ -209,6 +231,7 @@ named on stderr and ignored.
 | `GRANDEBANANA_CHROME_PORT` | `18821` | headless Chrome debugging port |
 | `GRANDEBANANA_CHROME` | `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` | Chrome binary |
 | `GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE` | off | `1` switches the version guard off (see [Chrome](#chrome)) |
+| `GRANDEBANANA_CHROME_DRAW` | on | `0`: never draw through the real page; what the library cannot draw fails |
 | `GRANDEBANANA_KEEPALIVE_MINUTES` | `30` | minutes between session checks |
 | `GRANDEBANANA_LIMIT_REST_MINUTES` | `60` | minutes of rest after the image limit is hit |
 | `GRANDEBANANA_NOTICE_GAP_HOURS` | `6` | one notice per kind at most this often |
@@ -237,16 +260,28 @@ python3 -m unittest discover -s tests
 ```
 
 Standard library only: no network beyond 127.0.0.1, no real Chrome, no account. `tests/fake_chrome.py` stands in
-for Chrome (it can pause itself, hang, exit, or ignore being closed) and `tests/fake_api.py` for
-`gemini_web_api.py`; every cookie value in the tests is made up. The 123 tests take about 90 seconds.
+for Chrome (it can pause itself, hang, exit, or ignore being closed), `tests/fake_api.py` for `gemini_web_api.py`
+and `tests/fake_page.py` for `gemini_web_chrome.py`; every cookie value in the tests is made up. The 157 tests
+take about two minutes. What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
+`./grandebanana draw "a red apple" --via chrome` (and once with `--ref`).
 
 ## Known issues
 
-- **`--ref` is broken since 2026-12-01.** Requests with an input picture stall until the 180-second budget runs
-  out. The upload succeeds and the stream opens, but the answer never arrives on the `StreamGenerate` stream the
-  library reads, while the web app itself still draws from pictures. gemini-webapi 2.1.1 is the latest release as
-  of 2026-12-01; see [HanaokaYuzu/Gemini-API#374](https://github.com/HanaokaYuzu/Gemini-API/issues/374) for a
-  similar stall. Prompts without `--ref` work.
+- **The library's call is a legacy one.** gemini-webapi 2.1.1 (the latest release as of 2026-12-01) sends
+  `StreamGenerate`; Google's page moved to `processSession` with the web build of 2026-11-12
+  ([HanaokaYuzu/Gemini-API#374](https://github.com/HanaokaYuzu/Gemini-API/issues/374); no released or proposed
+  version speaks it yet). On 2026-12-01 the old call drew 4 of 14 plain requests between 14:08 and 14:25 UTC
+  (nine error notices and one hang) and none of 9 requests with an input picture between 14:29 and 17:10 UTC (a
+  hang each time); from about 22:00 UTC both drew again, with an error notice or a hang now and then. The retries
+  and the page drawing above are the answer to that; if Google switches the old call off, every request will go
+  through the page until the library catches up.
+- A page drawing depends on the page's own names and layout (the prompt box, the temporary-chat button, the upload
+  menu, the Download button). If Google changes them, `--via chrome` fails with `temporary chat could not be
+  switched on`, `the upload button was not found on the page` or the like; the selectors are at the top of
+  `gemini_web_chrome.py`.
+- The library keeps a cookie cache in a file named after the value of `__Secure-1PSID` (fixed upstream after
+  2.1.1, not released). `gemini_web_api.py` gives it a temporary folder of its own for every call and removes the
+  files an earlier version left beside the jar, so no such file stays on disk.
 - Gemini often refuses to edit photos of real people.
 
 ## License

@@ -1,4 +1,5 @@
-"""Tests for grandebanana.py with a fake Chrome (fake_chrome.py) and a fake API script (fake_api.py).
+"""Tests for grandebanana.py with a fake Chrome (fake_chrome.py), a fake API script (fake_api.py) and a fake page
+script (fake_page.py, in place of gemini_web_chrome.py).
 
 No network beyond 127.0.0.1, no real Chrome, no Google account, no real cookies: every value is made up.
 Run from the repo root: python3 -m unittest discover -s tests -v
@@ -26,6 +27,7 @@ import grandebanana as gb  # noqa: E402
 
 FAKE_CHROME = os.path.join(HERE, "fake_chrome.py")
 FAKE_API = os.path.join(HERE, "fake_api.py")
+FAKE_PAGE = os.path.join(HERE, "fake_page.py")
 SECRET = "SECRET-made-up-value"  # must never show up in a report or a log
 
 
@@ -56,7 +58,8 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {
             "FAKE_CHROME_LOG": self.path("chrome.log"), "FAKE_API_LOG": self.path("api.log"),
             "FAKE_CHROME_MODE": "ok", "FAKE_CHROME_COOKIES": self.path("chrome-cookies.json"),
-            "FAKE_API_PLAN": self.path("plan.json")})
+            "FAKE_API_PLAN": self.path("plan.json"), "FAKE_PAGE_PLAN": self.path("page-plan.json"),
+            "FAKE_PAGE_LOG": self.path("page.log")})
         env.start()
         self.addCleanup(env.stop)
         for name in ("SSH_CONNECTION", "SSH_TTY", "FAKE_CHROME_WIPE", "FAKE_CHROME_STOP_AFTER", "FAKE_CHROME_HELPER",
@@ -66,6 +69,7 @@ class Base(unittest.TestCase):
             "GRANDEBANANA_STATE": self.tmp, "GRANDEBANANA_ACCOUNT": "acct", "GRANDEBANANA_CHROME": FAKE_CHROME,
             "GRANDEBANANA_PORT": self.port, "GRANDEBANANA_CHROME_PORT": self.chrome_port,
             "GRANDEBANANA_API_SCRIPT": FAKE_API, "GRANDEBANANA_API_PYTHON": sys.executable,
+            "GRANDEBANANA_CHROME_SCRIPT": FAKE_PAGE,
             "GRANDEBANANA_NOTIFY_COMMAND": [
                 sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.stdin.read() + '\\n')",
                 self.path("notices.jsonl")]}
@@ -133,6 +137,14 @@ class Base(unittest.TestCase):
     def plan(self, **answers):
         with open(self.path("plan.json"), "w", encoding="utf-8") as handle:
             json.dump(answers, handle)
+
+    def page_plan(self, *answers):
+        """What the page script answers, call by call; with none left it draws the picture."""
+        with open(self.path("page-plan.json"), "w", encoding="utf-8") as handle:
+            json.dump(list(answers), handle)
+
+    def page_calls(self):
+        return self.lines("page.log")
 
     def start_chrome(self, headless=True, port=True, profile=None, cookies=None, stop=False):
         """A fake Chrome that already has the profile open, as a leftover or someone else's Chrome would."""
@@ -568,7 +580,7 @@ class DrawTests(Base):
         self.write_jar("guest-0")
         self.plan(draw=[{"ok": False, "need_cookies": True, "status": "UNAUTHENTICATED"},
                         {"ok": False, "need_cookies": True, "broken": True, "status": "INIT_ERROR", "why": "init: ConnectError"}])
-        result = self.draw()
+        result = self.draw(via="api")  # the library alone; by default the page draws it (PageDrawTests)
         self.assertIn("the sign-in failed after a fresh copy", result["why"])
         self.assertEqual(self.notices(), ["error"])
         self.assertEqual(gb._read_json(gb.STATUS_FILE, {})["session"]["state"], "error")
@@ -645,6 +657,202 @@ class DrawTests(Base):
         report = gb.status_report()
         for text in (json.dumps(answer), json.dumps(report), read(self.path("log.jsonl")), read(gb.STATUS_FILE)):
             self.assertNotIn(SECRET, text)
+
+
+# ---------------------------------------------------------------- the real page, when the library cannot draw
+
+NOTICE = {"ok": False, "transient": True, "why": "Sorry, something went wrong. Please try your request again.", "tries": 3}
+HANG = {"ok": False, "broken": True, "why": "generate: no answer in 75 s", "tries": 2}
+
+
+class PageDrawTests(Base):
+    def draw(self, **kwargs):
+        return gb.draw("a red fox", out=self.path("out", "fox.jpg"), label="test", **kwargs)
+
+    def test_the_page_draws_what_the_library_answered_with_its_error_notice(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        result = self.draw(aspect="9:16")
+        self.assertEqual(result, {"ok": True, "path": self.path("out", "fox.jpg"), "full": True, "tries": 1, "via": "chrome"})
+        with open(result["path"], "rb") as handle:
+            self.assertEqual(handle.read(3), b"\xff\xd8\xff")
+        call, = self.page_calls()
+        self.assertEqual((call["port"], call["tries"], call["files"]), (self.chrome_port, gb.CHROME_TRIES, []))
+        self.assertIn("a red fox", call["prompt"])
+        self.assertIn("aspect ratio 9:16", call["prompt"])
+        self.assertEqual(len(self.chrome_starts()), 1)
+        self.assertNoChrome()  # started for this one request, ended after it
+        row = self.lines("log.jsonl")[-1]
+        self.assertEqual((row["ok"], row["via"]), (True, "chrome"))
+        self.assertIn("something went wrong", row["library"])
+        status = gb._read_json(gb.STATUS_FILE, {})
+        self.assertEqual((status["draw"]["via"], status["good_draw"]["via"]), ("chrome", "chrome"))
+
+    def test_the_page_draws_what_hung_in_the_library(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(HANG)])
+        self.assertEqual(self.draw().get("via"), "chrome")
+        self.assertNoChrome()
+
+    def test_the_page_draws_when_the_library_cannot_sign_in_with_fresh_cookies(self):
+        self.write_jar("guest-0")
+        self.plan(draw=[{"ok": False, "need_cookies": True, "status": "UNAUTHENTICATED"},
+                        {"ok": False, "need_cookies": True, "broken": True, "status": "INIT_ERROR", "why": "init: APIError 400"}])
+        result = self.draw()
+        self.assertEqual((result["ok"], result.get("via")), (True, "chrome"))
+        self.assertEqual(len(self.chrome_starts()), 2)  # the cookie copy, then the page
+        self.assertNoChrome()
+
+    def test_input_pictures_go_to_the_page(self):
+        self.write_jar("signed-in-0")
+        ref = self.path("ref.jpg")
+        with open(ref, "wb") as handle:
+            handle.write(b"\xff\xd8\xff")
+        self.plan(draw=[dict(NOTICE)])
+        self.assertTrue(self.draw(files=[ref])["ok"])
+        self.assertEqual(self.page_calls()[0]["files"], [ref])
+        self.assertIn("attached picture", self.page_calls()[0]["prompt"])
+
+    def test_the_jar_gets_the_cookies_of_the_chrome_that_drew(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        self.assertTrue(self.draw()["ok"])
+        self.assertEqual(self.jar_psid(), "signed-in-1")  # what the fake Chrome holds
+
+    def test_a_refusal_or_a_limit_is_not_taken_to_the_page(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[{"ok": False, "refused": True, "why": "I can't help with that.", "tries": 3},
+                        {"ok": False, "limit": True, "why": "limit: quota"}])
+        refused = self.draw()
+        self.assertEqual((refused["ok"], refused.get("refused")), (False, True))
+        self.assertTrue(self.draw()["limit"])
+        self.assertEqual((self.page_calls(), self.chrome_starts()), ([], []))
+        self.assertEqual([row["via"] for row in self.lines("log.jsonl") if "via" in row], ["api", "api"])
+
+    def test_a_signed_out_library_session_is_not_taken_to_the_page(self):
+        self.write_jar("guest-0")
+        self.chrome_cookies("guest-1")
+        self.assertIn("still not signed in", self.draw()["why"])
+        self.assertEqual(self.page_calls(), [])
+
+    def test_via_api_never_opens_the_page(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        result = self.draw(via="api")
+        self.assertEqual((result["ok"], result["why"]), (False, NOTICE["why"]))
+        self.assertEqual((self.page_calls(), self.chrome_starts()), ([], []))
+
+    def test_via_chrome_never_asks_the_library(self):
+        self.write_jar("signed-in-0")
+        result = self.draw(via="chrome")
+        self.assertEqual((result["ok"], result.get("via")), (True, "chrome"))
+        self.assertEqual(self.api_calls("draw"), [])
+        self.assertNoChrome()
+
+    def test_the_library_gives_up_at_its_first_hang_only_when_the_page_comes_next(self):
+        self.write_jar("signed-in-0")
+        self.draw()
+        self.draw(via="api")
+        gb.configure({**self.settings, "GRANDEBANANA_CHROME_DRAW": False})
+        self.draw()
+        self.assertEqual([call.get("hang_tries") for call in self.api_calls("draw")], ["1", None, None])
+
+    def test_an_unknown_via_is_refused(self):
+        result = self.draw(via="vertex")
+        self.assertFalse(result["ok"])
+        self.assertIn("via must be one of", result["why"])
+        self.assertEqual(self.api_calls("draw"), [])
+
+    def test_the_page_can_be_switched_off(self):
+        gb.configure({**self.settings, "GRANDEBANANA_CHROME_DRAW": False})
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        self.assertFalse(self.draw()["ok"])
+        self.assertEqual(self.page_calls(), [])
+
+    def test_both_failing_says_what_each_said_and_ends_chrome(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        self.page_plan({"ok": False, "broken": True, "why": "no answer on the page", "tries": 2})
+        result = self.draw()
+        self.assertFalse(result["ok"])
+        self.assertIn("library: Sorry, something went wrong", result["why"])
+        self.assertIn("page: no answer on the page", result["why"])
+        self.assertNoChrome()
+        self.assertEqual(self.lines("log.jsonl")[-1]["via"], "chrome")
+
+    def test_a_limit_on_the_page_rests(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        self.page_plan({"ok": False, "limit": True, "why": "I can create more images as soon as your limit resets."})
+        self.assertTrue(self.draw()["limit"])
+        self.assertTrue(gb.limited())
+        self.assertEqual(self.notices(), ["limit"])
+
+    def test_a_signed_out_page_sends_the_login_notice(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        self.page_plan({"ok": False, "login": True, "why": "the Chrome profile is signed out of Gemini"})
+        result = self.draw()
+        self.assertIn("page: the Chrome profile is signed out of Gemini", result["why"])
+        self.assertEqual(self.notices(), ["login"])
+        self.assertNoChrome()
+
+    def test_a_chrome_that_does_not_come_up_sends_the_chrome_notice(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        os.environ["FAKE_CHROME_MODE"] = "stop"
+        result = self.draw()
+        self.assertIn("Chrome is stopped/unresponsive", result["why"])
+        self.assertEqual((self.notices(), self.page_calls()), (["chrome"], []))
+        self.assertNoChrome()
+
+    def test_someone_elses_chrome_on_the_profile_is_not_driven(self):
+        self.write_jar("signed-in-0")
+        other = self.start_chrome(headless=False)
+        self.plan(draw=[dict(NOTICE)])
+        result = self.draw()
+        self.assertIn("the profile is open in another Chrome", result["why"])
+        self.assertEqual(self.page_calls(), [])
+        self.assertIsNone(other.poll())  # left alone
+
+    def test_a_leftover_headless_chrome_is_closed_first(self):
+        self.write_jar("signed-in-0")
+        left = self.start_chrome()
+        self.plan(draw=[dict(NOTICE)])
+        self.assertTrue(self.draw()["ok"])
+        self.assertTrue(wait_until(lambda: left.poll() is not None, 5))
+        self.assertNoChrome()
+
+    def test_not_from_an_ssh_shell(self):
+        self.write_jar("signed-in-0")
+        os.environ["SSH_CONNECTION"] = "1.2.3.4 1 5.6.7.8 22"
+        self.plan(draw=[dict(NOTICE)])
+        self.assertIn("not from an SSH shell", self.draw()["why"])
+        self.assertEqual((self.page_calls(), self.chrome_starts()), ([], []))
+
+    def test_a_page_script_that_cannot_be_read_fails_and_ends_chrome(self):
+        gb.configure({**self.settings, "GRANDEBANANA_CHROME_SCRIPT": self.path("nope.py")})
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        result = self.draw()
+        self.assertFalse(result["ok"])
+        self.assertIn("page: ", result["why"])
+        self.assertNoChrome()
+
+    def test_status_does_not_call_the_working_chrome_a_leftover(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[dict(NOTICE)])
+        self.page_plan({"ok": True, "sleep": 2})
+        seen = {}
+        worker = threading.Thread(target=lambda: seen.update(result=self.draw()))
+        worker.start()
+        self.assertTrue(wait_until(lambda: gb.chrome_holder() is not None, 10), "the page's Chrome did not start")
+        info = gb.chrome_info()
+        worker.join(30)
+        self.assertTrue(seen["result"]["ok"], seen)
+        self.assertEqual((info["holds_profile"], info.get("leftover")), (True, None))
+        self.assertNoChrome()
 
 
 # ---------------------------------------------------------------- status

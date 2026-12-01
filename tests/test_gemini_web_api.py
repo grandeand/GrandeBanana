@@ -59,9 +59,12 @@ class FakeLibrary:
         self.status = "AVAILABLE"  # account_status.name after init
         self.init_error = None  # raised by init instead of signing in
         self.generate_error = RuntimeError("no drawing in these tests")  # raised by generate_content
+        # What generate_content does call by call, before it falls back to generate_error: an exception to raise, a
+        # number of seconds to hang, or (text, images) to answer with.
+        self.answers = []
         self.rotate_result, self.rotate_error = "signed-in-ts-rotated", None
         self.session = []  # what client._live_client.cookies.jar holds after init
-        self.clients, self.rotations, self.prompts = [], [], []
+        self.clients, self.rotations, self.prompts, self.files = [], [], [], []
         self.cache_seen = []  # the library cache files init found in GEMINI_COOKIE_PATH
 
     def modules(self):
@@ -85,7 +88,14 @@ class FakeLibrary:
 
             async def generate_content(self, prompt, files=None, temporary=False):
                 lib.prompts.append((prompt, temporary))
-                raise lib.generate_error
+                lib.files.append(files)
+                step = lib.answers.pop(0) if lib.answers else lib.generate_error
+                if isinstance(step, (int, float)):
+                    await asyncio.sleep(step)
+                    step = RuntimeError("answered after its time")
+                if isinstance(step, BaseException):
+                    raise step
+                return types.SimpleNamespace(text=step[0], images=step[1])
 
             async def close(self):
                 """Like the library: a session that signed in leaves its cookies in the cache folder."""
@@ -259,7 +269,9 @@ class ProbeTests(Case):
         self.assertEqual((self.client().psid, self.client().psidts), ("signed-in-1", "signed-in-ts-1"))
         self.assertEqual(self.client()._cookies.calls, [(c["name"], c["value"], c["domain"], c["path"]) for c in SIGNED_IN])
 
-    def test_reads_the_library_cache_without_touching_it(self):
+    def test_the_library_gets_an_empty_cache_folder_and_the_jar_folder_is_left_alone(self):
+        """The library names its cache file after the value of __Secure-1PSID: it gets a folder of its own, and a
+        file an earlier version left beside the jar is neither read nor touched by a check that only reads."""
         self.write_jar(SIGNED_IN)
         cache = os.path.join(self.dir, "acct", ".cached_cookies_signed-in-1.json")
         with open(cache, "w", encoding="utf-8") as handle:
@@ -267,11 +279,9 @@ class ProbeTests(Case):
         os.utime(cache, (OLD_MTIME, OLD_MTIME))
         before = self.snapshot(), os.stat(cache).st_mtime_ns
         self.assertEqual(self.probe(), {"ok": True, "status": "AVAILABLE"})
-        self.assertEqual(self.lib.cache_seen, [[".cached_cookies_signed-in-1.json"]])  # the probe saw a copy
+        self.assertEqual(self.lib.cache_seen, [[]])  # an empty folder, not the jar's
         self.assertEqual((self.snapshot(), os.stat(cache).st_mtime_ns), before)
-        with open(cache, encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), '[{"stored": "earlier"}]')
-        self.assertFalse(os.path.exists(os.environ["GEMINI_COOKIE_PATH"]))  # the scratch copy is gone
+        self.assertFalse(os.path.exists(os.environ["GEMINI_COOKIE_PATH"]))  # and it is gone again
 
     def test_guest(self):
         before = self.write_jar(SIGNED_IN)
@@ -336,6 +346,16 @@ class CheckTests(Case):
         self.assert_jar_kept(before)
         self.assertTrue(self.client().closed)
 
+    def test_no_file_named_after_the_cookie_stays_beside_the_jar(self):
+        self.write_jar(SIGNED_IN)
+        legacy = os.path.join(self.dir, "acct", ".cached_cookies_signed-in-1.json")
+        with open(legacy, "w", encoding="utf-8") as handle:
+            handle.write("[]")
+        self.assert_has(self.check(), ok=True)
+        self.assertEqual(self.lib.cache_seen, [[]])  # the library's cache folder was an empty one of its own
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, "acct"))), ["cookies.json"])  # the old file is gone
+        self.assertNotIn("GEMINI_COOKIE_PATH", os.environ)
+
 
 class DrawTests(Case):
     def draw(self):
@@ -381,6 +401,154 @@ class DrawTests(Case):
         self.assertEqual(jar["rotated"], recent)
         self.assertEqual(stat.S_IMODE(os.stat(api.jar_file("acct")).st_mode), 0o600)
         self.assertTrue(self.client().closed)
+
+
+class AttemptTests(Case):
+    """What a request does when Gemini does not draw: asked again in a fresh session, and told apart."""
+    NOTICE = "Sorry, something went wrong. Please try your request again."
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(api, "PAUSES", (0, 0, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.out = os.path.join(self.dir, "out.jpg")
+
+    def draw(self, tries=3, budget=120, files=()):
+        return asyncio.run(api.draw("acct", "a cat", self.out, tries=tries, budget=budget, files=files))
+
+    def test_the_error_notice_is_transient_and_asked_again_in_a_fresh_session(self):
+        self.lib.answers = [(self.NOTICE, []), ("I encountered an error doing what you asked. Could you try again?", []),
+                            ("I seem to be encountering an error. Can I try something else for you?", [])]
+        result = self.draw()
+        self.assert_has(result, ok=False, transient=True, tries=3, why="I seem to be encountering an error. Can I try something else for you?")
+        self.assertNotIn("refused", result)
+        self.assertEqual(len(self.lib.clients), 3)  # a sign-in of its own each time
+        self.assertTrue(all(client.closed for client in self.lib.clients))
+        self.assertEqual(self.lib.prompts, [("a cat", True)] * 3)  # always a temporary chat
+
+    def test_an_empty_answer_is_transient(self):
+        self.lib.answers = [("", [])]
+        self.assert_has(self.draw(tries=1), ok=False, transient=True, why="no picture", log=["no picture"])
+
+    def test_anything_else_gemini_says_is_a_refusal(self):
+        self.lib.answers = [("I can't create images of real people.", [])] * 2
+        result = self.draw(tries=2)
+        self.assert_has(result, ok=False, refused=True, tries=2)
+        self.assertNotIn("transient", result)
+
+    def test_a_limit_notice_ends_at_once(self):
+        self.lib.answers = [("I can create more images as soon as your limit resets. Check your usage in Settings.", []), (self.NOTICE, [])]
+        self.assert_has(self.draw(), ok=False, limit=True, tries=1)
+        self.assertEqual(len(self.lib.clients), 1)
+
+    def test_a_hang_is_cut_off_and_asked_again(self):
+        self.lib.answers = [30, RuntimeError("stream closed")]
+        started = time.time()
+        with mock.patch.object(api, "ATTEMPT_SECONDS", 0.3):
+            result = self.draw(tries=2)
+        self.assertLess(time.time() - started, 10)
+        self.assert_has(result, ok=False, broken=True, tries=2, log=["hang", "error"])
+        self.assertIn("generate: RuntimeError stream closed", result["why"])
+        self.assertEqual(len(self.lib.clients), 2)
+
+    def test_with_hang_tries_the_first_hang_ends_the_attempts(self):
+        self.lib.answers = [30, (self.NOTICE, [])]
+        with mock.patch.object(api, "ATTEMPT_SECONDS", 0.3):
+            result = asyncio.run(api.draw("acct", "a cat", self.out, tries=3, budget=120, hang_tries=1))
+        self.assert_has(result, ok=False, broken=True, tries=1, log=["hang"])
+        self.lib.answers = [(self.NOTICE, []), (self.NOTICE, []), 30]  # error notices are still asked again
+        with mock.patch.object(api, "ATTEMPT_SECONDS", 0.3):
+            result = asyncio.run(api.draw("acct", "a cat", self.out, tries=3, budget=120, hang_tries=1))
+        self.assert_has(result, ok=False, broken=True, tries=3)
+
+    def test_input_pictures_get_the_longer_limit(self):
+        self.lib.answers = [0.6, 0.6]
+        with mock.patch.object(api, "ATTEMPT_SECONDS", 0.2), mock.patch.object(api, "ATTEMPT_SECONDS_FILES", 0.4):
+            self.assertIn("no answer in", self.draw(tries=1)["why"])
+            self.assertIn("no answer in", self.draw(tries=1, files=["/tmp/ref.jpg"])["why"])
+        self.assertEqual(self.lib.files, [None, ["/tmp/ref.jpg"]])
+
+    def test_no_new_attempt_without_time_for_it(self):
+        self.lib.answers = [(self.NOTICE, [])] * 3
+        with mock.patch.object(api, "PAUSES", (5, 5, 5)):
+            result = self.draw(tries=3, budget=22)  # the pause and 20 s for an attempt no longer fit
+        self.assert_has(result, ok=False, transient=True, tries=1, why=self.NOTICE)
+        self.assertEqual(len(self.lib.clients), 1)
+
+    def test_no_time_at_all(self):
+        self.assert_has(self.draw(budget=5), ok=False, why="no time left", tries=0)
+        self.assertEqual(self.lib.clients, [])
+
+    def test_a_picture_after_two_error_notices(self):
+        picture = types.SimpleNamespace(image_id="img-1")
+        self.lib.answers = [(self.NOTICE, []), (self.NOTICE, []), ("", [picture])]
+
+        async def full(client, image):
+            return b"\xff\xd8\xff full size"
+
+        def sips(args, **kwargs):  # stands in for /usr/bin/sips: source -> out
+            if args[0] == "/usr/bin/sips":
+                with open(args[-3], "rb") as source, open(args[-1], "wb") as out:
+                    out.write(source.read())
+            return types.SimpleNamespace(returncode=0)
+
+        with mock.patch.object(api, "full_size", full), mock.patch.object(api.subprocess, "run", sips):
+            result = self.draw()
+        self.assert_has(result, ok=True, full=True, tries=3, log=[self.NOTICE[:40], self.NOTICE[:40], "ok"])
+        with open(self.out, "rb") as handle:
+            self.assertEqual(handle.read(), b"\xff\xd8\xff full size")
+
+    def test_the_jar_folder_holds_only_the_jar_afterwards(self):
+        legacy = os.path.join(self.dir, "acct", ".cached_cookies_signed-in-1.json")
+        with open(legacy, "w", encoding="utf-8") as handle:
+            handle.write("[]")
+        self.lib.answers = [(self.NOTICE, [])] * 2
+        self.draw(tries=2)
+        self.assertEqual(self.lib.cache_seen, [[], [".cached_cookies_signed-in-1.json"]])  # the call's own folder, twice
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, "acct"))), ["cookies.json"])
+        self.assertNotIn("GEMINI_COOKIE_PATH", os.environ)
+
+    def test_answer_kinds(self):
+        for text, kind in (("", "transient"), (self.NOTICE, "transient"), ("Bir hata oluştu, tekrar dener misin?", "transient"),
+                           ("I encountered an error doing what you asked. Could you try again?", "transient"),
+                           ("You've reached your daily limit.", "limit"), ("I can't help with that request.", "refused"),
+                           ("Here is a description of a cat instead.", "refused")):
+            with self.subTest(text):
+                self.assertEqual(api.answer_kind(text), kind)
+
+
+class ClientTests(Case):
+    """new_client: the released library takes the two sign-in cookies, upstream PR 384 one jar."""
+
+    def test_released_form_gets_both_values_and_the_whole_jar(self):
+        client = api.new_client(SIGNED_IN)
+        self.assertEqual((client.psid, client.psidts), ("signed-in-1", "signed-in-ts-1"))
+        self.assertEqual(client._cookies.calls, [(c["name"], c["value"], c["domain"], c["path"]) for c in SIGNED_IN])
+
+    def test_one_argument_form_gets_a_jar_with_each_cookie_on_its_own_domain(self):
+        made = []
+
+        class Jar(FakeCookies):
+            pass
+
+        class GeminiClient:
+            def __init__(self, cookies=None, proxy=None, **kwargs):
+                made.append((cookies, proxy))
+
+        requests = types.ModuleType("curl_cffi.requests")
+        requests.Cookies = Jar
+        root = types.ModuleType("curl_cffi")
+        root.requests = requests
+        cookies = SIGNED_IN + [{"name": "OSID", "value": "signed-in-osid", "domain": "gemini.google.com", "path": "/"}]
+        with mock.patch.dict(sys.modules, {"curl_cffi": root, "curl_cffi.requests": requests}), \
+                mock.patch.object(sys.modules["gemini_webapi"], "GeminiClient", GeminiClient):
+            api.new_client(cookies)
+        (jar, proxy), = made
+        self.assertIsInstance(jar, Jar)
+        self.assertIsNone(proxy)  # the second cookie's value must never land in the proxy argument
+        self.assertEqual(jar.calls, [(c["name"], c["value"], c["domain"], c["path"]) for c in cookies])
 
 
 class MainTests(Case):

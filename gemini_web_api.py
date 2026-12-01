@@ -1,8 +1,8 @@
 """Browserless drawing for GrandeBanana: the Gemini web app through the gemini-webapi library.
 
 Called by grandebanana.py as a subprocess, one picture per call; prints one JSON line:
-  {"ok": true, "full": bool} | {"ok": false, "why": ..., "limit": bool, "refused": bool, "need_cookies": bool,
-                                "broken": bool, "status": <account status>}
+  {"ok": true, "full": bool} | {"ok": false, "why": ..., "limit": bool, "refused": bool, "transient": bool,
+                                "need_cookies": bool, "broken": bool, "status": <account status>}
 Modes: --profile/--prompt-file/--out (draw), --check <account> (keep-alive: sign in, rotate, write the jar back) and
 --probe <account> (a read-only session check for `grandebanana status`).
 "status" is the library's account status after sign-in (AVAILABLE, UNAUTHENTICATED for a guest session, ...) or one
@@ -23,10 +23,21 @@ Runs in the repo's .venv. Tested with Python 3.13.
   request is refused (BardErrorInfo 1003). The web app's Download button sends RPC c8o8Fe with the picture's own
   info block, its token and a 1 as the second flag (the temporary-chat flag; with 0 it is refused), which answers
   with 1536x2752. full_size() sends that; if it fails the preview is kept and "full": false says so.
-- Every attempt is a fresh temporary chat; a refusal is asked again until `tries` or the budget runs out; a quota
-  notice ends at once (limit). Cookie values are never printed or logged.
-- It relies on library internals (client._batch_execute, get_rich_content_field, the c8o8Fe payload, the cookie
-  cache files), so the library version is pinned in requirements.txt.
+- Every attempt is a fresh sign-in and a fresh temporary chat, and has ATTEMPT_SECONDS (longer with input
+  pictures) to answer: a request that hangs no longer uses up the whole budget. What Gemini answers without a
+  picture is told apart: its own error notice ("Sorry, something went wrong", "I encountered an error ...") is
+  "transient" and a hang or an exception is "broken"; both are asked again after a growing pause, and when they stay
+  that way grandebanana.py draws the request through the real page in Chrome (with --hang-tries 1 the first hang
+  already ends the attempts: the page is quicker than a second one). Anything else Gemini says instead of
+  drawing is "refused" and is asked again too. A quota notice ends at once (limit).
+- Google's web app itself no longer uses the StreamGenerate call the library sends (since the 2026-11-12 build it
+  talks to processSession); the old call still answers, but in spells it gives the error notice or hangs while the
+  page draws. Hence the limits and retries here and the Chrome fallback.
+- The library's own cookie cache is kept out of the jar folder: 2.1.1 names that file after the value of
+  __Secure-1PSID. Every call gets an empty temporary folder for it, removed afterwards; the jar is the only store.
+  Cookie values are never printed or logged.
+- It relies on library internals (client._batch_execute, client._cookies, get_rich_content_field, the c8o8Fe
+  payload), so the library version is pinned in requirements.txt.
 """
 import argparse
 import asyncio
@@ -42,6 +53,12 @@ import time
 
 STATE_DIR = os.environ.get("GRANDEBANANA_JAR_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "jar")
 ROTATE_EVERY = 10 * 60
+ATTEMPT_SECONDS = 75  # one attempt's answer; of 186 pictures drawn in three days the slowest took 64 s
+ATTEMPT_SECONDS_FILES = 100  # with input pictures (the slowest of 137 took 68 s, upload included)
+PAUSES = (3, 6, 12)  # seconds before the second, third, fourth... attempt
+# Gemini's own error notice in place of an answer (English and Turkish wording seen so far): not a refusal.
+ERROR_NOTICE = re.compile(r"something went wrong|encounter(?:ed|ing) an error|can i try something else|"
+                          r"try (?:your request |that )?again|bir (?:hata|sorun) oluştu|bir hatayla karşılaş|tekrar dene", re.I)
 # Limit notices in the answer text (English and Turkish wording seen so far).
 LIMIT = re.compile(r"günlük sınır|sınırına ulaş|limitine ulaş|limitinize ulaş|daily limit|reached (?:your|the) (?:daily )?limit|"
                    r"image generation limit|görsel (?:oluşturma|üretme) sınır|yarın tekrar|try again tomorrow|come back tomorrow|"
@@ -150,35 +167,85 @@ def merged(old, session_jar):
     return list(out.values())
 
 
-async def draw(profile, prompt, out, tries, budget, files=()):
-    deadline = time.time() + budget
-    cookies, rotated = load_jar(profile)
-    values = {c["name"]: c["value"] for c in cookies}
-    if not values.get("__Secure-1PSID"):
-        return {"ok": False, "need_cookies": True, "status": "NO_COOKIES", "why": "no cookies stored"}
-    os.environ["GEMINI_COOKIE_PATH"] = os.path.dirname(jar_file(profile))
+@contextlib.contextmanager
+def library_cache(profile):
+    """An empty folder for the library's own cookie cache for the length of one call, removed afterwards, and the
+    cache files an earlier version of this script let the library keep beside the jar are deleted: 2.1.1 names
+    them after the value of __Secure-1PSID."""
+    folder = os.path.dirname(jar_file(profile))
+    with contextlib.suppress(OSError):
+        for name in os.listdir(folder):
+            if name.startswith(".cached_cookies_"):
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(folder, name))
+    scratch = tempfile.mkdtemp(prefix="grandebanana-cache-")
+    before = os.environ.get("GEMINI_COOKIE_PATH")
+    os.environ["GEMINI_COOKIE_PATH"] = scratch
+    try:
+        yield scratch
+    finally:
+        if before is None:
+            os.environ.pop("GEMINI_COOKIE_PATH", None)
+        else:
+            os.environ["GEMINI_COOKIE_PATH"] = before
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def new_client(cookies):
+    """A library client holding the whole stored jar, each cookie on its own domain. Works with the released 2.1.1
+    (GeminiClient(psid, psidts)) and with the one-argument form of upstream PR 384 (GeminiClient(cookies=jar))."""
+    import inspect
+
     from gemini_webapi import GeminiClient
-    from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError, UsageLimitExceededError
-    from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
 
-    _catch_blocks()
+    values = {c["name"]: c["value"] for c in cookies}
+    try:
+        names = list(inspect.signature(GeminiClient.__init__).parameters)
+    except (TypeError, ValueError):
+        names = []
+    if "cookies" in names and "secure_1psid" not in names:
+        from curl_cffi.requests import Cookies
 
+        jar = Cookies()
+        for c in cookies:
+            jar.set(c["name"], c["value"], domain=c.get("domain") or ".google.com", path=c.get("path") or "/")
+        return GeminiClient(cookies=jar)
     client = GeminiClient(values["__Secure-1PSID"], values.get("__Secure-1PSIDTS"))
     for c in cookies:
         client._cookies.set(c["name"], c["value"], domain=c.get("domain") or ".google.com", path=c.get("path") or "/")
-    result, log, signed_in = {"ok": False, "why": "not tried"}, [], False
+    return client
+
+
+def answer_kind(text):
+    """What an answer without a picture is: "limit", "transient" (Gemini's own error notice, or nothing at all) or
+    "refused" (anything else it says instead of drawing)."""
+    if LIMIT.search(text):
+        return "limit"
+    if not text or ERROR_NOTICE.search(text):
+        return "transient"
+    return "refused"
+
+
+async def attempt(profile, prompt, out, files, left):
+    """One try: a fresh sign-in, a fresh temporary chat, the answer within the attempt's own time limit.
+    Returns the result with "note" (a short word for the log of tries)."""
+    from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError, UsageLimitExceededError
+    from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
+
+    cookies, rotated = load_jar(profile)
+    client = new_client(cookies)
+    signed_in = False
     try:
         try:
-            await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), 90)
+            await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), min(90, max(left - 5, 10)))
         except AuthError as exc:
-            return {"ok": False, "need_cookies": True, "status": "AUTH_ERROR", "why": f"sign-in refused: {str(exc)[:120]}"}
+            return {"ok": False, "need_cookies": True, "status": "AUTH_ERROR", "why": f"sign-in refused: {str(exc)[:120]}", "note": "auth"}
         except Exception as exc:  # noqa: BLE001 - a 400 hang, a changed page: fresh cookies once, then the browser
             return {"ok": False, "need_cookies": True, "broken": True, "status": "INIT_ERROR",
-                    "why": f"init: {type(exc).__name__} {str(exc)[:120]}"}
+                    "why": f"init: {type(exc).__name__} {str(exc)[:120]}", "note": "init error"}
         status = getattr(client.account_status, "name", str(client.account_status))
         if status != "AVAILABLE":
-            signed_in = False
-            return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})"}
+            return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})", "note": "guest"}
         signed_in = True
         if time.time() - rotated > ROTATE_EVERY:
             try:
@@ -186,55 +253,42 @@ async def draw(profile, prompt, out, tries, budget, files=()):
                     rotated = time.time()
             except Exception:  # noqa: BLE001 - the drawing still works with the cookies it has
                 pass
-        while len(log) < tries:
-            left = deadline - time.time()
-            if left < 15:
-                result = {"ok": False, "why": "no time left"}
-                break
+        limit = min(ATTEMPT_SECONDS_FILES if files else ATTEMPT_SECONDS, max(left - 10, 10))
+        try:
+            _BLOCKS.clear()
+            response = await asyncio.wait_for(client.generate_content(prompt, files=list(files) or None, temporary=True), limit)
+        except UsageLimitExceededError as exc:
+            return {"ok": False, "limit": True, "why": f"limit: {str(exc)[:120]}", "note": "limit"}
+        except TemporarilyBlockedError as exc:
+            return {"ok": False, "limit": True, "why": f"blocked for now: {str(exc)[:120]}", "note": "blocked"}
+        except asyncio.TimeoutError:
+            return {"ok": False, "broken": True, "why": f"generate: no answer in {int(limit)} s", "note": "hang"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "broken": True, "why": f"generate: {type(exc).__name__} {str(exc)[:120]}", "note": "error"}
+        text = (response.text or "").strip()
+        if response.images:
+            folder = tempfile.mkdtemp(prefix="gemini-web-", dir=os.path.dirname(out))
+            data = None
             try:
-                _BLOCKS.clear()
-                response = await asyncio.wait_for(client.generate_content(prompt, files=list(files) or None, temporary=True), min(180, left))
-            except UsageLimitExceededError as exc:
-                result = {"ok": False, "limit": True, "why": f"limit: {str(exc)[:120]}"}
-                log.append("limit")
-                break
-            except TemporarilyBlockedError as exc:
-                result = {"ok": False, "limit": True, "why": f"blocked for now: {str(exc)[:120]}"}
-                log.append("blocked")
-                break
-            except Exception as exc:  # noqa: BLE001
-                result = {"ok": False, "broken": True, "why": f"generate: {type(exc).__name__} {str(exc)[:120]}"}
-                log.append("error")
-                break
-            text = (response.text or "").strip()
-            if response.images:
-                folder = tempfile.mkdtemp(prefix="gemini-web-", dir=os.path.dirname(out))
-                data = None
                 try:
-                    try:
-                        data = await asyncio.wait_for(full_size(client, response.images[0]), 90)
-                    except Exception:  # noqa: BLE001 - the preview below is still a picture
-                        data = None
-                    if data:
-                        source = os.path.join(folder, "full.img")
-                        with open(source, "wb") as handle:
-                            handle.write(data)
-                    else:
-                        source = await response.images[0].save(path=folder, filename="preview.png", full_size=True)
-                    subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "95", source, "--out", out],
-                                   check=True, capture_output=True, timeout=60)
-                finally:
-                    subprocess.run(["/bin/rm", "-rf", folder], check=False)
-                result = {"ok": True, "full": bool(data)}
-                log.append("ok")
-                break
-            if LIMIT.search(text):
-                result = {"ok": False, "limit": True, "why": text[:160]}
-                log.append("limit")
-                break
-            result = {"ok": False, "refused": True, "why": text[:160] or "no picture"}
-            log.append(text[:40] or "no picture")
-            await asyncio.sleep(3)
+                    data = await asyncio.wait_for(full_size(client, response.images[0]), 90)
+                except Exception:  # noqa: BLE001 - the preview below is still a picture
+                    data = None
+                if data:
+                    source = os.path.join(folder, "full.img")
+                    with open(source, "wb") as handle:
+                        handle.write(data)
+                else:
+                    source = await response.images[0].save(path=folder, filename="preview.png", full_size=True)
+                subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "95", source, "--out", out],
+                               check=True, capture_output=True, timeout=60)
+            except Exception as exc:  # noqa: BLE001 - drawn, but the file could not be fetched or written
+                return {"ok": False, "broken": True, "why": f"save: {type(exc).__name__} {str(exc)[:120]}", "note": "save error"}
+            finally:
+                subprocess.run(["/bin/rm", "-rf", folder], check=False)
+            return {"ok": True, "full": bool(data), "note": "ok"}
+        kind = answer_kind(text)
+        return {"ok": False, kind: True, "why": text[:160] or "no picture", "note": text[:40] or "no picture"}
     finally:
         if signed_in:  # a guest session's cookies would overwrite the signed-in ones
             try:
@@ -242,9 +296,38 @@ async def draw(profile, prompt, out, tries, budget, files=()):
             except Exception:  # noqa: BLE001
                 pass
         try:
-            await client.close()
+            await asyncio.wait_for(client.close(), 20)
         except Exception:  # noqa: BLE001
             pass
+
+
+async def draw(profile, prompt, out, tries, budget, files=(), hang_tries=None):
+    """`hang_tries`: how many attempts may run into their time limit before the request is given up (all of them
+    when None). grandebanana.py passes 1 when the real page can draw the request instead: a hang costs the whole
+    ATTEMPT_SECONDS, the page about 30 seconds."""
+    deadline = time.time() + budget
+    cookies, _ = load_jar(profile)
+    if not any(c["name"] == "__Secure-1PSID" and c["value"] for c in cookies):
+        return {"ok": False, "need_cookies": True, "status": "NO_COOKIES", "why": "no cookies stored"}
+    _catch_blocks()
+    result, log = {"ok": False, "why": "not tried"}, []
+    with library_cache(profile):
+        while len(log) < tries:
+            left = deadline - time.time()
+            if left < 20:
+                if not log:
+                    result = {"ok": False, "why": "no time left"}
+                break
+            result = await attempt(profile, prompt, out, files, left)
+            log.append(result.pop("note"))
+            if result.get("ok") or result.get("limit") or result.get("need_cookies"):
+                break
+            if hang_tries is not None and log.count("hang") >= hang_tries:
+                break
+            pause = PAUSES[min(len(log), len(PAUSES)) - 1]
+            if len(log) >= tries or deadline - time.time() < pause + 20:
+                break
+            await asyncio.sleep(pause)
     return {**result, "tries": len(log), "log": log}
 
 
@@ -253,66 +336,53 @@ async def check(profile):
     __Secure-1PSIDTS with the library, write the jar back. A session untouched for an hour was still signed in, one
     untouched for about three hours was not."""
     cookies, rotated = load_jar(profile)
-    values = {c["name"]: c["value"] for c in cookies}
-    if not values.get("__Secure-1PSID"):
+    if not any(c["name"] == "__Secure-1PSID" and c["value"] for c in cookies):
         return {"ok": False, "need_cookies": True, "status": "NO_COOKIES", "why": "no cookies stored"}
-    os.environ["GEMINI_COOKIE_PATH"] = os.path.dirname(jar_file(profile))
-    from gemini_webapi import GeminiClient
-    from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
+    with library_cache(profile):
+        from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
 
-    client = GeminiClient(values["__Secure-1PSID"], values.get("__Secure-1PSIDTS"))
-    for c in cookies:
-        client._cookies.set(c["name"], c["value"], domain=c.get("domain") or ".google.com", path=c.get("path") or "/")
-    try:
-        await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), 90)
-        status = getattr(client.account_status, "name", str(client.account_status))
-        if status != "AVAILABLE":
-            return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})"}
-        rotation = "skipped"
+        client = new_client(cookies)
         try:
-            if await asyncio.wait_for(rotate_1psidts(client._live_client), 30):
-                rotated, rotation = time.time(), "ok"
+            await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), 90)
+            status = getattr(client.account_status, "name", str(client.account_status))
+            if status != "AVAILABLE":
+                return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})"}
+            rotation = "skipped"
+            try:
+                if await asyncio.wait_for(rotate_1psidts(client._live_client), 30):
+                    rotated, rotation = time.time(), "ok"
+            except Exception as exc:  # noqa: BLE001
+                rotation = type(exc).__name__
+            save_jar(profile, merged(cookies, client._live_client.cookies.jar), rotated)
+            return {"ok": True, "status": status, "rotation": rotation}
         except Exception as exc:  # noqa: BLE001
-            rotation = type(exc).__name__
-        save_jar(profile, merged(cookies, client._live_client.cookies.jar), rotated)
-        return {"ok": True, "status": status, "rotation": rotation}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "need_cookies": True, "status": "INIT_ERROR", "why": f"init: {type(exc).__name__} {str(exc)[:100]}"}
-    finally:
-        try:
-            await client.close()
-        except Exception:  # noqa: BLE001
-            pass
+            return {"ok": False, "need_cookies": True, "status": "INIT_ERROR", "why": f"init: {type(exc).__name__} {str(exc)[:100]}"}
+        finally:
+            try:
+                await asyncio.wait_for(client.close(), 20)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 async def probe(profile):
     """Read-only session check for `grandebanana status`: sign in with the stored jar and report the account status.
-    Nothing is rotated and nothing in the jar folder is written. The library keeps its own cookie cache in that folder
-    (.cached_cookies_*.json, written by client.close() and deleted when a cached session turns out a guest), so the
-    probe gets a temporary copy of that cache, which it may read and change, and which is removed afterwards."""
+    Nothing is rotated and nothing in the jar folder is written or removed: the library gets an empty temporary
+    folder for its own cookie cache, removed afterwards."""
     cookies, _ = load_jar(profile)
-    values = {c["name"]: c["value"] for c in cookies}
-    if not values.get("__Secure-1PSID"):
+    if not any(c["name"] == "__Secure-1PSID" and c["value"] for c in cookies):
         return {"ok": False, "status": "NO_COOKIES", "why": "no cookies stored"}
     scratch = tempfile.mkdtemp(prefix="grandebanana-probe-")
     try:
-        folder = os.path.dirname(jar_file(profile))
-        for name in os.listdir(folder):
-            if name.startswith(".cached_cookies_"):
-                shutil.copy2(os.path.join(folder, name), scratch)
         os.environ["GEMINI_COOKIE_PATH"] = scratch
-        return await _probe(cookies, values)
+        return await _probe(cookies)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-async def _probe(cookies, values):
-    from gemini_webapi import GeminiClient
+async def _probe(cookies):
     from gemini_webapi.exceptions import AuthError
 
-    client = GeminiClient(values["__Secure-1PSID"], values.get("__Secure-1PSIDTS"))
-    for c in cookies:
-        client._cookies.set(c["name"], c["value"], domain=c.get("domain") or ".google.com", path=c.get("path") or "/")
+    client = new_client(cookies)
     try:
         await asyncio.wait_for(client.init(timeout=30, auto_close=False, auto_refresh=False, verbose=False), 40)
         status = getattr(client.account_status, "name", str(client.account_status))
@@ -325,7 +395,7 @@ async def _probe(cookies, values):
         return {"ok": False, "status": "INIT_ERROR", "why": f"init: {type(exc).__name__} {str(exc)[:100]}"}
     finally:
         try:
-            await client.close()
+            await asyncio.wait_for(client.close(), 20)
         except Exception:  # noqa: BLE001
             pass
 
@@ -354,11 +424,13 @@ def main():
     parser.add_argument("--tries", type=int, default=4)
     parser.add_argument("--budget", type=float, default=150)
     parser.add_argument("--file", action="append", default=[], help="an input picture (repeatable)")
+    parser.add_argument("--hang-tries", type=int, default=None,
+                        help="give up after this many attempts that ran into their time limit (default: no limit of its own)")
     args = parser.parse_args()
     with open(args.prompt_file, encoding="utf-8") as handle:
         prompt = handle.read()
     try:
-        result = asyncio.run(draw(args.profile, prompt, args.out, args.tries, args.budget, args.file))
+        result = asyncio.run(draw(args.profile, prompt, args.out, args.tries, args.budget, args.file, args.hang_tries))
     except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "broken": True, "why": f"{type(exc).__name__}: {str(exc)[:160]}"}
     print(json.dumps(result, ensure_ascii=False), flush=True)

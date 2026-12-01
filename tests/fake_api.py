@@ -8,7 +8,8 @@ values are made up by the tests; nothing here is a real cookie.
 FAKE_API_PLAN  a JSON file {"draw": [answer, ...], "check": [...], "probe": [...]}: each call takes the first answer
                of its kind (the file is rewritten without it); an empty or missing list falls back to the jar rule.
                An answer may carry "sleep" (seconds before answering) and, for a draw, "picture": false.
-FAKE_API_LOG   a file that gets one JSON line per call: {"mode", "profile", "psid"} (psid: the made-up value).
+FAKE_API_LOG   a file that gets one JSON line per call: {"mode", "profile", "psid"} (psid: the made-up value), and
+               "hang_tries" when a draw was called with --hang-tries.
 """
 import fcntl
 import json
@@ -68,7 +69,8 @@ def main():
     note = os.environ.get("FAKE_API_LOG")
     if note:
         with open(note, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"mode": mode, "profile": profile, "psid": jar(profile).get("__Secure-1PSID")}) + "\n")
+            handle.write(json.dumps({"mode": mode, "profile": profile, "psid": jar(profile).get("__Secure-1PSID"),
+                                     **({"hang_tries": argv[argv.index("--hang-tries") + 1]} if "--hang-tries" in argv else {})}) + "\n")
     answer = planned(mode) or by_jar(mode, profile)
     time.sleep(float(answer.pop("sleep", 0) or 0))
     if mode == "draw" and answer.get("ok") and answer.pop("picture", True):

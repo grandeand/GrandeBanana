@@ -7,11 +7,15 @@ How it works
 - `grandebanana.py serve` runs under launchd in the GUI session, listening on 127.0.0.1:PORT. It must not be started
   from an SSH shell: on macOS a Chrome started there cannot open the login keychain and writes empty cookies over
   the profile's own.
-- Drawing is browserless: gemini_web_api.py (the gemini-webapi library) with the account's cookie jar, a fresh
+- Drawing is browserless first: gemini_web_api.py (the gemini-webapi library) with the account's cookie jar, a fresh
   temporary chat each time, full-size download. Requests are drawn one at a time.
-- Chrome is only where the cookies come from: when the jar's session has turned into a guest one, headless Chrome
+- When the library cannot draw a request (Gemini's error notice, a hang, a broken call: the web app no longer uses
+  the call the library sends, and in spells only the page itself draws), that one request is drawn through the real
+  page: headless Chrome opens the account's profile, gemini_web_chrome.py types the prompt into gemini.google.com
+  and saves the picture with the page's own Download button, and Chrome is ended again. No Chrome stays open.
+- Chrome is also where the cookies come from: when the jar's session has turned into a guest one, headless Chrome
   opens the account's profile for a few seconds, the Google cookies are copied, and the drawing is asked again.
-  The Chrome that a copy starts is always ended again, whatever happens to it.
+  The Chrome that a copy or a page drawing starts is always ended again, whatever happens to it.
 - Every 30 minutes the server checks the session and rotates the cookie (KEEPALIVE).
 - `grandebanana draw "<prompt>" [--ref FILE] [--out PATH] [--ratio 9:16]` asks the server and prints one JSON line.
   Works over SSH too, since the server does the work.
@@ -31,6 +35,8 @@ program with a message instead of running on defaults.
   GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE
                             1 lets a Chrome of another version than the one that last opened the profile open it
                             (default: such a Chrome is refused, since it can come up signed out)
+  GRANDEBANANA_CHROME_DRAW  0 switches the drawing through the real page off: what the library cannot draw then
+                            fails (default: on)
   GRANDEBANANA_KEEPALIVE_MINUTES   minutes between session checks (default 30)
   GRANDEBANANA_LIMIT_REST_MINUTES  minutes of rest after the image limit is hit (default 60)
   GRANDEBANANA_NOTICE_GAP_HOURS    one notice per kind at most this often (default 6)
@@ -42,10 +48,11 @@ program with a message instead of running on defaults.
                             optional: a command run for each notice (a string split like a shell line; in
                             config.json also a list). It gets the notice as JSON on stdin and in
                             GRANDEBANANA_NOTICE_KIND / _TITLE / _BODY
-  GRANDEBANANA_API_SCRIPT, GRANDEBANANA_API_PYTHON
+  GRANDEBANANA_API_SCRIPT, GRANDEBANANA_API_PYTHON, GRANDEBANANA_CHROME_SCRIPT
                             for tests: another script, or another interpreter, in place of gemini_web_api.py and
-                            the Python that runs this file (environment only: config.json cannot name a program
-                            for the server to run in their place)
+                            the Python that runs this file, and another script in place of gemini_web_chrome.py
+                            (environment only: config.json cannot name a program for the server to run in their
+                            place)
 Notices are written to the log whether or not a hook is set. Details: README.md.
 """
 import argparse
@@ -80,6 +87,7 @@ DEFAULTS = {
     "GRANDEBANANA_CHROME_PORT": 18821,
     "GRANDEBANANA_CHROME": DEFAULT_CHROME,
     "GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE": False,
+    "GRANDEBANANA_CHROME_DRAW": True,
     "GRANDEBANANA_KEEPALIVE_MINUTES": 30,
     "GRANDEBANANA_LIMIT_REST_MINUTES": 60,
     "GRANDEBANANA_NOTICE_GAP_HOURS": 6,
@@ -89,9 +97,10 @@ DEFAULTS = {
     "GRANDEBANANA_NOTIFY_COMMAND": "",
     "GRANDEBANANA_API_SCRIPT": "",
     "GRANDEBANANA_API_PYTHON": "",
+    "GRANDEBANANA_CHROME_SCRIPT": "",
 }
 LOWEST = {"GRANDEBANANA_PORT": 1, "GRANDEBANANA_CHROME_PORT": 1, "GRANDEBANANA_KEEPALIVE_MINUTES": 1}
-ENV_ONLY = ("GRANDEBANANA_API_SCRIPT", "GRANDEBANANA_API_PYTHON")  # never from config.json
+ENV_ONLY = ("GRANDEBANANA_API_SCRIPT", "GRANDEBANANA_API_PYTHON", "GRANDEBANANA_CHROME_SCRIPT")  # never from config.json
 
 
 def _coerce(name, value):
@@ -149,7 +158,7 @@ def configure(settings=None):
     """Set the module's paths and numbers from settings (load_settings() when None; a dict is laid over the defaults)."""
     global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, STATUS_FILE, API_SCRIPT, API_PYTHON
     global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, NOTIFY_COMMAND
-    global LIMIT_REST, KEEPALIVE, NOTICE_GAP, ALLOW_VERSION_CHANGE
+    global LIMIT_REST, KEEPALIVE, NOTICE_GAP, ALLOW_VERSION_CHANGE, CHROME_DRAW, CHROME_SCRIPT
     SETTINGS = load_settings() if settings is None else {"GRANDEBANANA_STATE": os.path.join(HOME, "state"), **DEFAULTS, **settings}
     STATE = os.path.realpath(os.path.expanduser(SETTINGS["GRANDEBANANA_STATE"]))
     ACCOUNT = SETTINGS["GRANDEBANANA_ACCOUNT"]
@@ -164,6 +173,8 @@ def configure(settings=None):
     STATUS_FILE = os.path.join(STATE, "last.json")  # the latest draw, good draw, keep-alive, session check and export
     API_SCRIPT = os.path.expanduser(SETTINGS["GRANDEBANANA_API_SCRIPT"]) or os.path.join(HOME, "gemini_web_api.py")
     API_PYTHON = os.path.expanduser(SETTINGS["GRANDEBANANA_API_PYTHON"]) or sys.executable
+    CHROME_SCRIPT = os.path.expanduser(SETTINGS["GRANDEBANANA_CHROME_SCRIPT"]) or os.path.join(HOME, "gemini_web_chrome.py")
+    CHROME_DRAW = bool(SETTINGS["GRANDEBANANA_CHROME_DRAW"])
     PORT, CHROME_PORT = int(SETTINGS["GRANDEBANANA_PORT"]), int(SETTINGS["GRANDEBANANA_CHROME_PORT"])
     # Keep Chrome on the version the profile was signed in with: an auto-updated Chrome can come up signed out.
     CHROME = os.path.expanduser(SETTINGS["GRANDEBANANA_CHROME"])
@@ -177,8 +188,11 @@ def configure(settings=None):
     NOTICE_GAP = int(SETTINGS["GRANDEBANANA_NOTICE_GAP_HOURS"]) * 3600
 
 
-TRIES = 3
-BUDGET = 180
+TRIES = 3  # the library's attempts at one request
+BUDGET = 180  # seconds the library has for them (one attempt is cut off after 75, with input pictures after 100)
+CHROME_TRIES = 2  # the real page's attempts at a request the library could not draw
+CHROME_BUDGET = 170  # seconds the page has for them, Chrome's start included
+VIAS = ("auto", "api", "chrome")  # a request's "via": the library first and the page when needed; only one of them
 configure()
 
 DRAW_LOCK = threading.Lock()
@@ -844,6 +858,14 @@ def _export():
             return _fail("chrome", f"the profile is open in another Chrome ({describe_chrome(holder)}) without "
                                    f"debugging port {CHROME_PORT}; close that Chrome")
         return _copy_cookies(navigate=True)
+    return _own_chrome(_copy_cookies)
+
+
+def _own_chrome(use):
+    """Run use() while a headless Chrome of ours has the account's profile open: started here, and always ended
+    before this returns. The caller has made sure no Chrome holds the profile. use()'s answer, or a _fail(...) when
+    Chrome could not be started. The profile's cookie store is copied aside first and put back if the sign-in
+    cookies went missing from it (see settle_store_backup)."""
     if _running():
         return _fail("chrome", f"port {CHROME_PORT} answers but no Chrome holds the profile: another program uses it")
     problem = _version_problem()
@@ -855,7 +877,7 @@ def _export():
         proc = _start_browser()
         CHROME_STARTED[:] = [proc]
         problem = _wait_for(proc)
-        return _fail("chrome", problem) if problem else _copy_cookies()
+        return _fail("chrome", problem) if problem else use()
     except OSError as exc:
         return _fail("chrome", f"Chrome could not be started: {exc}")
     finally:
@@ -869,6 +891,54 @@ def _export():
 
 
 # ---------------------------------------------------------------- drawing
+
+def chrome_draw(text, out, files, budget):
+    """Draw one request through the real Gemini page: headless Chrome opens the account's profile for this request,
+    gemini_web_chrome.py works the page, and Chrome is ended again. Its answer ({"ok": True, "full": ...} or
+    {"ok": False, "why": ..., limit / refused / transient / login / broken}), or {"ok": False, "kind": "chrome",
+    "why": ...} when Chrome itself was the trouble. After a picture the jar gets that Chrome's cookies: the page has
+    just used them, so they are the freshest there are."""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return _fail("chrome", "not from an SSH shell: a Chrome started there cannot open the login keychain")
+    holder = chrome_holder()
+    if holder and holder["ours"]:
+        log(chrome=f"closing a leftover headless Chrome ({describe_chrome(holder)})")
+        if not stop_chrome(holder["pid"], holder["pgid"]):
+            return _fail("chrome", f"Chrome is stopped/unresponsive and could not be closed ({describe_chrome(holder)})")
+        holder = chrome_holder()
+    if holder:  # someone's own window on the profile is never driven
+        return _fail("chrome", f"the profile is open in another Chrome ({describe_chrome(holder)}); close that Chrome")
+
+    def use():
+        fd, prompt_file = tempfile.mkstemp(prefix="grandebanana-prompt-")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        try:
+            run = subprocess.run([sys.executable, CHROME_SCRIPT, "--port", str(CHROME_PORT), "--prompt-file", prompt_file,
+                                  "--out", out, "--tries", str(CHROME_TRIES), "--budget", str(int(budget))]
+                                 + [arg for f in files for arg in ("--file", f)],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=budget + 30)
+            lines = (run.stdout or "").strip().splitlines()
+            answer = json.loads(lines[-1]) if lines else {"ok": False, "broken": True, "why": f"no answer (exit {run.returncode})"}
+        except subprocess.TimeoutExpired:
+            answer = {"ok": False, "broken": True, "why": "the page drawing timed out"}
+        except ValueError:
+            answer = {"ok": False, "broken": True, "why": "unreadable answer from the page drawing"}
+        except OSError as exc:
+            answer = {"ok": False, "broken": True, "why": f"cannot run {CHROME_SCRIPT}: {exc.strerror or exc}"}
+        finally:
+            os.remove(prompt_file)
+        if answer.get("ok"):
+            copied = _copy_cookies()
+            remember(export={"ok": copied["ok"], "kind": copied.get("kind", ""), "why": copied["why"]})
+        return answer
+
+    EXPORTING.set()  # a Chrome of ours is at work on the profile: not a leftover
+    try:
+        return _own_chrome(use)
+    finally:
+        EXPORTING.clear()
+
 
 def _api(args, timeout):
     env = {**os.environ, "GRANDEBANANA_JAR_DIR": JAR_DIR}
@@ -898,8 +968,56 @@ def out_problem(out):
     return None
 
 
-def draw(prompt, out=None, aspect=None, label="", files=()):
-    """{"ok": True, "path": ...} or {"ok": False, "why": ...}. One at a time."""
+def _draw_api(text, out, files, started, page_next=False):
+    """The request through the library, with fresh cookies from Chrome once when it asks for them.
+    (result with the script's flags, the script's last answer). With page_next the first attempt that hangs ends
+    the library's turn: the page draws the request sooner than a second hang would end."""
+    jar = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
+    result, exported, answer = {"ok": False, "why": "not tried"}, False, {}
+    for _ in range(2):
+        left = started + BUDGET - time.time()
+        if left < 20:
+            result = {"ok": False, "why": "no time left"}
+            break
+        if not os.path.exists(jar):
+            copied, exported = export_cookies(), True
+            if not copied["ok"]:
+                result = {"ok": False, "why": copied["why"]}
+                notify(copied["kind"], copied["why"])
+                break
+        fd, prompt_file = tempfile.mkstemp(prefix="grandebanana-prompt-")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        try:
+            result = _api(["--profile", ACCOUNT, "--prompt-file", prompt_file, "--out", out, "--tries", str(TRIES),
+                           "--budget", str(int(left))] + (["--hang-tries", "1"] if page_next else [])
+                          + [arg for f in files for arg in ("--file", f)], left + 30)
+        finally:
+            os.remove(prompt_file)
+        answer = result
+        if result.get("need_cookies") and not exported:
+            copied, exported = export_cookies(), True
+            if copied["ok"]:
+                continue  # asked once more with the fresh cookies
+            result = {"ok": False, "why": copied["why"]}
+            notify(copied["kind"], copied["why"])
+        elif result.get("need_cookies") and session_from(result, "draw")["state"] == "error":
+            # the library cannot even sign in with cookies fresh from Chrome: the page may still draw
+            result = {"ok": False, "broken": True, "why": f"the sign-in failed after a fresh copy from Chrome: {result.get('why')}"}
+            notify("error", result["why"])
+        elif result.get("need_cookies"):  # fresh cookies from Chrome and still not signed in
+            result = {"ok": False, "why": f"still not signed in after a fresh copy from Chrome: {result.get('why')}"}
+            notify("login", result["why"])
+        break
+    return result, answer
+
+
+def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
+    """{"ok": True, "path": ...} or {"ok": False, "why": ...}. One at a time. `via`: "auto" (the library, and the real
+    page in Chrome when the library cannot draw it), "api" (the library only) or "chrome" (the page only)."""
+    via = str(via or "auto").lower()
+    if via not in VIAS:
+        return {"ok": False, "why": f"via must be one of {', '.join(VIAS)}, not {via!r}"}
     if out:
         out = os.path.abspath(os.path.expanduser(str(out)))
         problem = out_problem(out)
@@ -929,56 +1047,40 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
             slug = re.sub(r"[^a-z0-9]+", "-", (label or prompt[:40]).lower()).strip("-")[:40] or "image"
             out = os.path.join(OUT, f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}.jpg")
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        jar = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
-        result, exported, answer = {"ok": False, "why": "not tried"}, False, {}
-        for _ in range(2):
-            left = started + BUDGET - time.time()
-            if left < 20:
-                result = {"ok": False, "why": "no time left"}
-                break
-            if not os.path.exists(jar):
-                copied, exported = export_cookies(), True
-                if not copied["ok"]:
-                    result = {"ok": False, "why": copied["why"]}
-                    notify(copied["kind"], copied["why"])
-                    break
-            fd, prompt_file = tempfile.mkstemp(prefix="grandebanana-prompt-")
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-            try:
-                result = _api(["--profile", ACCOUNT, "--prompt-file", prompt_file, "--out", out, "--tries", str(TRIES),
-                               "--budget", str(int(left))] + [arg for f in files for arg in ("--file", f)], left + 30)
-            finally:
-                os.remove(prompt_file)
-            answer = result
-            if result.get("need_cookies") and not exported:
-                copied, exported = export_cookies(), True
-                if copied["ok"]:
-                    continue  # asked once more with the fresh cookies
-                result = {"ok": False, "why": copied["why"]}
-                notify(copied["kind"], copied["why"])
-            elif result.get("need_cookies") and session_from(result, "draw")["state"] == "error":
-                result = {"ok": False, "why": f"the sign-in failed after a fresh copy from Chrome: {result.get('why')}"}
-                notify("error", result["why"])
-            elif result.get("need_cookies"):  # fresh cookies from Chrome and still not signed in
-                result = {"ok": False, "why": f"still not signed in after a fresh copy from Chrome: {result.get('why')}"}
-                notify("login", result["why"])
-            break
+        result, answer, used, library_why = {"ok": False, "why": "not tried"}, {}, "api", ""
+        if via != "chrome":
+            result, answer = _draw_api(text, out, files, started, page_next=via == "auto" and CHROME_DRAW)
+        # The page draws what the library could not: Gemini's error notice, a hang, a broken call. Not a refusal in
+        # Gemini's own words, a limit or a signed-out profile: the page would only say the same.
+        if via == "chrome" or (via == "auto" and CHROME_DRAW and not result.get("ok") and not result.get("limit")
+                               and (result.get("broken") or result.get("transient"))):
+            used, library_why = "chrome", "" if via == "chrome" else str(result.get("why") or "")
+            page = chrome_draw(text, out, files, CHROME_BUDGET)
+            if page.get("kind") == "chrome":
+                notify("chrome", page["why"])
+            elif page.get("login"):
+                notify("login", page["why"])
+            if via == "chrome" or page.get("ok") or page.get("limit") or page.get("refused"):
+                result = page
+            else:
+                result = {"ok": False, "why": f"library: {library_why}; page: {page.get('why')}"}
         if result.get("limit"):
             _write_json(LIMIT_FILE, {"until": time.time() + LIMIT_REST})
             notify("limit", str(result.get("why") or "")[:120])
         if result.get("ok"):
-            result = {"ok": True, "path": out, "full": result.get("full", False), "tries": result.get("tries")}
+            result = {"ok": True, "path": out, "full": result.get("full", False), "tries": result.get("tries"),
+                      **({"via": "chrome"} if used == "chrome" else {})}
         else:
             result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "refused", "tries")}
         seconds = round(time.time() - started, 1)
-        events = {"draw": {"ok": result["ok"], "why": result.get("why", ""), "label": label, "seconds": seconds}}
+        events = {"draw": {"ok": result["ok"], "why": result.get("why", ""), "label": label, "seconds": seconds, "via": used}}
         if result["ok"]:
-            events["good_draw"] = {"label": label, "seconds": seconds, "path": out, "full": result.get("full")}
+            events["good_draw"] = {"label": label, "seconds": seconds, "path": out, "full": result.get("full"), "via": used}
         if answer.get("ok") or answer.get("need_cookies"):
             events["session"] = session_from(answer, "draw")
         remember(**events)
-        log(label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds,
+        log(label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds, via=used,
+            **({"library": library_why[:160]} if library_why else {}),
             path=result.get("path", ""), full=result.get("full"), refs=len(files), prompt=prompt[:120])
         return result
 
@@ -1254,7 +1356,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"ok": False, "why": "bad request"})
         if not prompt:
             return self._send(400, {"ok": False, "why": "empty prompt"})
-        self._send(200, draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or []))
+        self._send(200, draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
+                             data.get("via") or "auto"))
 
     def log_message(self, *args):
         pass
@@ -1317,10 +1420,13 @@ def client(argv):
     parser.add_argument("--label", "--etiket", dest="label", default="", help="a short name for the log (project)")
     parser.add_argument("--ref", "--referans", dest="ref", action="append", default=[],
                         help="an input picture (a path on the server machine; repeatable)")
+    parser.add_argument("--via", "--yol", dest="via", choices=VIAS, default="auto",
+                        help="auto: the library, and the real page in Chrome when the library cannot draw it (default); "
+                             "api: the library only; chrome: the page only")
     args = parser.parse_args(argv)
     prompt = args.prompt if args.prompt is not None else sys.stdin.read()
     body = json.dumps({"prompt": prompt, "out": os.path.abspath(args.out) if args.out else None, "aspect": args.ratio,
-                       "label": args.label, "files": [os.path.abspath(f) for f in args.ref]}).encode()
+                       "label": args.label, "files": [os.path.abspath(f) for f in args.ref], "via": args.via}).encode()
     request = urllib.request.Request(f"http://127.0.0.1:{PORT}/draw", data=body, headers={"Content-Type": "application/json"})
     try:
         result = json.loads(urllib.request.urlopen(request, timeout=900).read())
@@ -1357,8 +1463,9 @@ def login():
 
 
 USAGE = ('usage: grandebanana draw "<prompt>" [--ref picture.jpg] [--out file.jpg] [--ratio 9:16] [--label project]\n'
+         "                         [--via auto|api|chrome]\n"
          "       grandebanana status [--fast | --check] | grandebanana login | grandebanana serve\n"
-         "       (Turkish aliases: ciz, durum, --referans, --cikti, --oran, --etiket, --hizli, --yokla)")
+         "       (Turkish aliases: ciz, durum, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla)")
 
 
 def main():

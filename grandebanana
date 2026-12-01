@@ -1,0 +1,4 @@
+#!/bin/sh
+# GrandeBanana client and server: grandebanana draw "<prompt>" [--ref picture] [--out file.jpg] [--ratio 9:16] [--label project]
+DIR="$(cd "$(dirname "$0")" && pwd -P)"
+exec "$DIR/.venv/bin/python" "$DIR/grandebanana.py" "$@"

@@ -17,7 +17,7 @@ call the same command and the server draws their requests one at a time.
 
 - macOS (it uses launchd, `sips` and the login keychain through Chrome).
 - Google Chrome. An auto-updated Chrome can come up signed out of the profile; pinning a copy and pointing
-  `GRANDEBANANA_CHROME` at it avoids that.
+  `GRANDEBANANA_CHROME` at it avoids that (see [Chrome](#chrome)).
 - Python 3.11 or newer (tested with 3.13).
 - A Google account with a Gemini subscription that can generate images.
 
@@ -54,7 +54,7 @@ signed-in Google session.
   reference). The path is on the machine the server runs on.
 - `--label`: a short name that shows in the log.
 - The prompt can also come on stdin.
-- Turkish aliases work too: `ciz`, `durum`, `--oran`, `--cikti`, `--referans`, `--etiket`.
+- Turkish aliases work too: `ciz`, `durum`, `--oran`, `--cikti`, `--referans`, `--etiket`, `--hizli`, `--yokla`.
 
 The output is one JSON line:
 
@@ -64,8 +64,8 @@ The output is one JSON line:
 ```
 
 - `full: false`: the full-size download failed and the 768x1376 preview was kept.
-- `limit: true`: the account's image quota is used up. The server rests for an hour and answers `limit` until then.
-  Do not retry in a loop.
+- `limit: true`: the account's image quota is used up. The server rests for an hour
+  (`GRANDEBANANA_LIMIT_REST_MINUTES`) and answers `limit` until then. Do not retry in a loop.
 - `refused: true`: Gemini declined the prompt. Rephrase it.
 
 A picture takes about 20-40 seconds. Requests that arrive together wait in the queue; the 180-second budget of
@@ -79,6 +79,57 @@ ssh server '~/GrandeBanana/grandebanana draw "..." --ref /tmp/input.jpg --label 
 scp server:<path> .
 ```
 
+`draw` exits 0 when the picture was drawn, 1 when it was not (the JSON says why), 2 when the server did not answer.
+
+## Status
+
+```sh
+./grandebanana status            # checks the session now, unless a check from the last 60 seconds is at hand
+./grandebanana status --fast     # no check: the last known state
+./grandebanana status --check    # always check
+```
+
+One JSON report (one line when piped, indented on a terminal). Exit 0 when the server answered, 2 when it did not.
+
+Plain `status` signs in to Gemini to see whether the session is still good: a few seconds, up to a minute when the
+network hangs, and at most one sign-in a minute. A script that only asks whether the server is up should call
+`status --fast` or `GET /health`, which answer at once.
+
+```json
+{"ok": true, "busy": false, "limited": false, "account": "default",
+ "ready": true, "summary": "ready", "warnings": [], "notices": "log only",
+ "server": {"up": true, "pid": 4242, "port": 18820, "since": "2026-01-01 09:00:00", "busy": false},
+ "session": {"at": "2026-01-01 12:00:00", "ago": "3 s", "state": "signed-in", "status": "AVAILABLE", "source": "probe"},
+ "last_good_draw": {"at": "...", "ago": "12 min", "label": "project", "seconds": 23.4, "path": "...", "full": true},
+ "last_draw": {"at": "...", "ago": "12 min", "ok": true, "why": "", "label": "project", "seconds": 23.4},
+ "keepalive": {"at": "...", "ago": "8 min", "ok": true, "state": "ok/ok"},
+ "last_export": {"at": "...", "ago": "2 h 5 min", "ok": true, "kind": "", "why": "31 cookies copied from Chrome"},
+ "chrome": {"holds_profile": false, "binary": "...", "version": "158.0.8127.36", "profile_version": "158.0.8127.36", "version_ok": true},
+ "limit": {"resting": false},
+ "jar": {"exists": true, "at": "...", "ago": "8 min", "age_s": 480, "from": "session", "cookies": 31, "signed_in_cookie": true}}
+```
+
+- `ok`, `busy`, `limited`, `account`: what `GET /health` says. `ok` means the server answered, nothing more. With
+  the server down the report is built from the state files and carries `"ok": false` and `"why": "server: ..."`.
+- `ready`: a draw can start now with a session known to be signed in. `summary` is `ready` or `not ready: ...` with
+  every reason: the server is down, the limit rest, no cookies, a session that is not signed in, or a signed-in
+  record older than a keep-alive interval plus five minutes.
+- `session.state`: `signed-in`, `guest` (the copied cookies turned into a guest session; the next draw or
+  keep-alive copies fresh ones from Chrome, so this is normal between refreshes), `no-cookies`, `error` (the check
+  could not run: no network, a changed page) or `unknown`. `source` says who saw it: `probe`, `draw` or
+  `keepalive`. The check is read-only: it signs in with the stored cookies and reads the account status, without
+  rotating or writing anything. It is skipped while a draw runs (`session.note` says so).
+- `last_good_draw`, `last_draw`, `keepalive`, `last_export`: the latest of each, kept in `state/last.json`.
+- `chrome`: the Chrome binary and its version, the version that last opened the profile, and, when a Chrome has the
+  profile open, its pid, its state (`running` or `stopped`), whether this tool started it (`ours`) and whether it
+  outlived its export (`leftover`).
+- `limit`: `resting`, and `until` and `left` while it rests. `jar`: age and origin of the stored cookies (`chrome`:
+  copied from the profile; `session`: written back after a draw or keep-alive). Never a cookie value.
+- `warnings`: things that do not stop a draw now but will: a stopped or leftover Chrome on the profile, a Chrome
+  version the refresh refuses, no Chrome at the configured path, a notice key file that cannot be read, a failed
+  keep-alive.
+- `notices`: the notice hooks that are set, or `log only`.
+
 ## How it works
 
 - `grandebanana.py serve` listens on `127.0.0.1:18820`. Nothing is exposed to the network.
@@ -89,30 +140,97 @@ scp server:<path> .
 - Chrome only supplies the cookies. Copied cookies turn into a guest session after 30 minutes to a few hours; when
   that happens, headless Chrome opens the profile for a few seconds, the fresh cookies are copied, and the request
   is tried again. Chrome is closed the rest of the time.
-- Every 30 minutes the server checks the session and rotates the cookie.
+- Every 30 minutes the server checks the session and rotates the cookie. When the session has turned into a guest
+  one, it copies fresh cookies from Chrome and checks again; the refresh counts only when that second check is
+  signed in.
 - Log: `state/log.jsonl` (prompts are cut to 120 characters; cookie values are never logged).
+
+## Chrome
+
+- The Chrome a cookie copy starts is always closed again, on every path: `Browser.close`, then SIGTERM, then
+  SIGKILL to its process group. A Chrome that was paused from outside (a memory guard sending SIGSTOP) is killed
+  and reported as `Chrome is stopped/unresponsive (pid N ...)`, not as a sign-out.
+- A headless Chrome of this tool that is still running from earlier is closed and started afresh, never read: its
+  cookies may be hours old. The server also closes one when it starts. A server that is stopped with SIGTERM in the
+  middle of a cookie copy kills that copy's Chrome before it exits.
+- A Chrome that someone else has open on the profile is never closed. If it is stopped, or has no debugging port,
+  the copy fails and says so; quit that Chrome.
+- Cookies are only ever read from a Chrome of this user that holds this profile and is itself the process
+  listening on the debugging port (asked from `lsof`). If something else answers on the port, for example another
+  install with the same `GRANDEBANANA_CHROME_PORT`, the copy fails instead of reading it.
+- Before a cookie copy starts Chrome, the profile's cookie store is copied aside. If the sign-in cookies are gone
+  from the store afterwards (a Chrome that cannot open the login keychain writes empty ones), the copy is put
+  back, with its journal, once that Chrome has ended.
+- **Version guard.** A Chrome of another version than the one that last opened the profile can come up signed out.
+  So a cookie copy refuses to start a Chrome whose version differs from the profile's (`chrome.version_ok: false`
+  in the status report), and draws then fail with a message that names both versions. Three ways on: point
+  `GRANDEBANANA_CHROME` at the Chrome that signed in (a pinned copy never changes), or run `./grandebanana login`
+  once with the new Chrome, check that Gemini is still signed in and quit the window, or set
+  `GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE=1` to switch the guard off.
+- `login` and the cookie copy refuse to run from an SSH shell.
 
 ## Security
 
 The server has no authentication. Any process on the machine can ask it to draw (using the
 account's quota), have it write a `.jpg` to any path that user can write, and upload local pictures to Gemini
-through `--ref`. Requests from a browser page (anything that sends an `Origin` header) are refused. Run it only on a
-machine you trust.
+through `--ref`. Run it only on a machine you trust.
+
+Requests from a web page are refused, since a page open in a browser on the same machine can reach `127.0.0.1` too:
+403 for a request with an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` that is not
+`127.0.0.1` or `localhost` (DNS rebinding; a request with no `Host` header at all is not from a browser and is let
+through); 415 for a `POST /draw` that is not `application/json`; 413 above 1 MB.
+A program that calls the HTTP endpoints itself (`POST /draw` with `{"prompt", "out", "aspect", "label", "files"}`,
+`GET /health`, `GET /status`) must send `Content-Type: application/json` and none of the browser headers.
+
+`GET /status` tells any local process more than `/health` does: process ids, the Chrome and output paths, the
+labels of the last draws and which notice hooks are set (never a cookie value or a key). `GET /status?check=1`
+makes the server sign in to Gemini once per call.
 
 ## Settings
 
-Environment variables, or `state/config.json` with the same names (the environment wins):
+Environment variables, or `state/config.json` with the same names (the environment wins; an empty value counts
+as not set). A `config.json` that cannot be read or a value that makes no sense (a port that is not a number, an
+account label that is not a plain folder name) stops the program with a message. An unknown name in the file is
+named on stderr and ignored.
 
 | Name | Default | |
 |---|---|---|
-| `GRANDEBANANA_STATE` | `./state` | state folder (set by `install-launchd.sh`) |
+| `GRANDEBANANA_STATE` | `./state` | state folder (set by `install-launchd.sh`; environment only) |
 | `GRANDEBANANA_ACCOUNT` | `default` | a label for the account; names the cookie jar folder |
 | `GRANDEBANANA_PORT` | `18820` | server port |
 | `GRANDEBANANA_CHROME_PORT` | `18821` | headless Chrome debugging port |
 | `GRANDEBANANA_CHROME` | `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` | Chrome binary |
-| `GRANDEBANANA_NOTIFY_URL` | | optional: gets a JSON POST `{"title", "body", "tag", "urgent"}` when the quota runs out or the sign-in drops |
+| `GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE` | off | `1` switches the version guard off (see [Chrome](#chrome)) |
+| `GRANDEBANANA_KEEPALIVE_MINUTES` | `30` | minutes between session checks |
+| `GRANDEBANANA_LIMIT_REST_MINUTES` | `60` | minutes of rest after the image limit is hit |
+| `GRANDEBANANA_NOTICE_GAP_HOURS` | `6` | one notice per kind at most this often |
+| `GRANDEBANANA_NOTIFY_URL` | | optional: gets a JSON POST `{"title", "body", "tag", "urgent"}` for each notice |
 | `GRANDEBANANA_NOTIFY_KEY_FILE` | | optional: a file whose content is sent with each notice |
 | `GRANDEBANANA_NOTIFY_KEY_HEADER` | `Authorization` | the header for that key (`Authorization` sends `Bearer <key>`) |
+| `GRANDEBANANA_NOTIFY_COMMAND` | | optional: a command run for each notice (a string split like a shell line; a list in `config.json`) |
+
+## Notices
+
+A notice is sent when the image limit is reached (`limit`), when fresh cookies from Chrome are still not signed in
+(`login`), when Chrome is the trouble (`chrome`: stopped, the wrong version, the profile open elsewhere) and when
+the session cannot be checked (`error`). A draw sends its notice at once; the keep-alive sends one on the second
+failure in a row. Each kind is sent at most once per `GRANDEBANANA_NOTICE_GAP_HOURS`.
+
+- Every notice is written to `state/log.jsonl`, with or without a hook.
+- `GRANDEBANANA_NOTIFY_URL` gets `{"title", "body", "tag": "grandebanana-<kind>", "urgent": true}`.
+- `GRANDEBANANA_NOTIFY_COMMAND` gets the same JSON plus `"kind"` on stdin, and `GRANDEBANANA_NOTICE_KIND`,
+  `GRANDEBANANA_NOTICE_TITLE` and `GRANDEBANANA_NOTICE_BODY` in its environment.
+- A notice that reached no hook does not use up the gap: the next one of that kind is sent again.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+Standard library only: no network beyond 127.0.0.1, no real Chrome, no account. `tests/fake_chrome.py` stands in
+for Chrome (it can pause itself, hang, exit, or ignore being closed) and `tests/fake_api.py` for
+`gemini_web_api.py`; every cookie value in the tests is made up. The suite takes about a minute and a half.
 
 ## Known issues
 

@@ -7,7 +7,7 @@ Behaviour comes from the environment it is started with:
   FAKE_CHROME_MODE     ok (default) | stop (SIGSTOP itself at once, as a memory guard would) | stop-later (answer,
                        then SIGSTOP itself after FAKE_CHROME_STOP_AFTER seconds) | exit (exit 3 at once) |
                        hang (never listen) | stubborn (ignore Browser.close and SIGTERM)
-  FAKE_CHROME_VERSION  what --version prints (default 158.0.8127.36)
+  FAKE_CHROME_VERSION  what --version prints (default 158.0.0.0)
   FAKE_CHROME_COOKIES  a JSON file with the cookie list Storage.getCookies hands out (default: none)
   FAKE_CHROME_LOG      a file that gets one JSON line per start and per DevTools call
   FAKE_CHROME_WIPE     when set, empty the profile's Default/Cookies table at start and leave a journal beside it
@@ -149,7 +149,7 @@ class Server(socketserver.ThreadingTCPServer):
 
 def main():
     if "--version" in sys.argv:
-        print(f"Google Chrome {os.environ.get('FAKE_CHROME_VERSION', '158.0.8127.36')}")
+        print(f"Google Chrome {os.environ.get('FAKE_CHROME_VERSION', '158.0.0.0')}")
         return 0
     mode = os.environ.get("FAKE_CHROME_MODE", "ok")
     note(start=mode, args=sys.argv[1:])

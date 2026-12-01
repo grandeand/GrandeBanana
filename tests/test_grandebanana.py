@@ -306,7 +306,7 @@ class ExportTests(Base):
     def test_unreadable_chrome_version_on_a_used_profile(self):
         os.makedirs(gb.PROFILE, exist_ok=True)
         with open(os.path.join(gb.PROFILE, "Last Version"), "w", encoding="utf-8") as handle:
-            handle.write("158.0.8127.36")
+            handle.write("158.0.0.0")
         os.environ["FAKE_CHROME_VERSION"] = "unknown"
         result = gb.export_cookies()
         self.assertIn("could not be read", result["why"])
@@ -356,7 +356,7 @@ class ExportTests(Base):
         self.assertTrue(gb.export_cookies()["ok"])
         gb.configure(self.settings)
         with open(os.path.join(gb.PROFILE, "Last Version"), "w", encoding="utf-8") as handle:
-            handle.write("158.0.8127.36")  # what the fake reports
+            handle.write("158.0.0.0")  # what the fake reports
         self.assertTrue(gb.export_cookies()["ok"])
 
     def test_cookie_store_is_put_back_when_the_sign_in_cookies_vanish(self):
@@ -782,7 +782,7 @@ class StatusTests(Base):
         with open(os.path.join(gb.PROFILE, "Last Version"), "w", encoding="utf-8") as handle:
             handle.write("157.0.1.2")
         report = gb.status_report(probe=False)
-        self.assertEqual((report["chrome"]["version"], report["chrome"]["version_ok"]), ("158.0.8127.36", False))
+        self.assertEqual((report["chrome"]["version"], report["chrome"]["version_ok"]), ("158.0.0.0", False))
         self.assertTrue(any("cookie refresh is refused" in w for w in report["warnings"]))
 
     def serve(self):

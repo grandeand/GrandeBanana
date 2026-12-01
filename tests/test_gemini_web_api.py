@@ -1,8 +1,8 @@
 """Tests for gemini_web_api.py against a stand-in gemini_webapi package: no network, no Chrome, temp jars only.
 
-The real library is not installed for the system python3. Each test puts a fake one into sys.modules (and takes it
-out again afterwards); its client signs in the way the test sets: AVAILABLE, a guest (UNAUTHENTICATED), or an
-exception from init. The jar folder is a temp dir. Every cookie value here is made up.
+The real library is not needed, and is not used when it is installed: each test puts a stand-in into sys.modules
+(and takes it out again afterwards). Its client signs in the way the test sets: AVAILABLE, a guest (UNAUTHENTICATED),
+or an exception from init. The jar folder is a temp dir. Every cookie value here is made up.
 """
 import asyncio
 import contextlib
@@ -31,7 +31,7 @@ UsageLimitExceededError = type("UsageLimitExceededError", (Exception,), {})
 
 
 def cookie(name, value, domain=".google.com", path="/"):
-    """A cookie as the live session's jar yields it (http.cookiejar.Cookie has these four attributes)."""
+    """A cookie as a session's jar yields it: an object with a name, a value, a domain and a path."""
     return types.SimpleNamespace(name=name, value=value, domain=domain, path=path)
 
 

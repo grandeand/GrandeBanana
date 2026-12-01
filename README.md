@@ -105,7 +105,7 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
  "last_draw": {"at": "...", "ago": "12 min", "ok": true, "why": "", "label": "project", "seconds": 23.4},
  "keepalive": {"at": "...", "ago": "8 min", "ok": true, "state": "ok/ok"},
  "last_export": {"at": "...", "ago": "2 h 5 min", "ok": true, "kind": "", "why": "31 cookies copied from Chrome"},
- "chrome": {"holds_profile": false, "binary": "...", "version": "158.0.8127.36", "profile_version": "158.0.8127.36", "version_ok": true},
+ "chrome": {"holds_profile": false, "binary": "...", "version": "158.0.0.0", "profile_version": "158.0.0.0", "version_ok": true},
  "limit": {"resting": false},
  "jar": {"exists": true, "at": "...", "ago": "8 min", "age_s": 480, "from": "session", "cookies": 31, "signed_in_cookie": true}}
 ```
@@ -157,11 +157,14 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
 - A Chrome that someone else has open on the profile is never closed. If it is stopped, or has no debugging port,
   the copy fails and says so; quit that Chrome.
 - Cookies are only ever read from a Chrome of this user that holds this profile and is itself the process
-  listening on the debugging port (asked from `lsof`). If something else answers on the port, for example another
-  install with the same `GRANDEBANANA_CHROME_PORT`, the copy fails instead of reading it.
+  listening on the debugging port (asked from `lsof`; when `lsof` cannot be run, that last check is skipped). If
+  something else answers on the port, for example another install with the same `GRANDEBANANA_CHROME_PORT`, the
+  copy fails instead of reading it.
 - Before a cookie copy starts Chrome, the profile's cookie store is copied aside. If the sign-in cookies are gone
   from the store afterwards (a Chrome that cannot open the login keychain writes empty ones), the copy is put
-  back, with its journal, once that Chrome has ended.
+  back, with its journal, once that Chrome has ended. A cookie copy that never got that far, because the server
+  was stopped or killed in the middle, is settled the same way when the server stops, when it starts again, and
+  before the next cookie copy.
 - **Version guard.** A Chrome of another version than the one that last opened the profile can come up signed out.
   So a cookie copy refuses to start a Chrome whose version differs from the profile's (`chrome.version_ok: false`
   in the status report), and draws then fail with a message that names both versions. Three ways on: point
@@ -235,7 +238,7 @@ python3 -m unittest discover -s tests
 
 Standard library only: no network beyond 127.0.0.1, no real Chrome, no account. `tests/fake_chrome.py` stands in
 for Chrome (it can pause itself, hang, exit, or ignore being closed) and `tests/fake_api.py` for
-`gemini_web_api.py`; every cookie value in the tests is made up. The suite takes about a minute and a half.
+`gemini_web_api.py`; every cookie value in the tests is made up. The 123 tests take about 90 seconds.
 
 ## Known issues
 

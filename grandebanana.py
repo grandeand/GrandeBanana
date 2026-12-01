@@ -44,7 +44,8 @@ program with a message instead of running on defaults.
                             GRANDEBANANA_NOTICE_KIND / _TITLE / _BODY
   GRANDEBANANA_API_SCRIPT, GRANDEBANANA_API_PYTHON
                             for tests: another script, or another interpreter, in place of gemini_web_api.py and
-                            the Python that runs this file
+                            the Python that runs this file (environment only: config.json cannot name a program
+                            for the server to run in their place)
 Notices are written to the log whether or not a hook is set. Details: README.md.
 """
 import argparse
@@ -90,6 +91,7 @@ DEFAULTS = {
     "GRANDEBANANA_API_PYTHON": "",
 }
 LOWEST = {"GRANDEBANANA_PORT": 1, "GRANDEBANANA_CHROME_PORT": 1, "GRANDEBANANA_KEEPALIVE_MINUTES": 1}
+ENV_ONLY = ("GRANDEBANANA_API_SCRIPT", "GRANDEBANANA_API_PYTHON")  # never from config.json
 
 
 def _coerce(name, value):
@@ -124,12 +126,14 @@ def load_settings(environ=None):
         if not isinstance(stored, dict):
             raise SystemExit(f"grandebanana: {path} must hold one JSON object")
         for name in stored:
-            if name not in DEFAULTS:
+            if name in ENV_ONLY:
+                print(f"grandebanana: {name} is read from the environment only; ignored in {path}", file=sys.stderr)
+            elif name not in DEFAULTS:
                 print(f"grandebanana: unknown setting {name!r} in {path} (ignored)", file=sys.stderr)
     values = {"GRANDEBANANA_STATE": state, "_file": path if os.path.isfile(path) else ""}
     for name, default in DEFAULTS.items():
         source, value = "the environment", environ.get(name)
-        if not value:
+        if not value and name not in ENV_ONLY:
             source, value = path, stored.get(name)
         if value is None or value == "":
             values[name] = default

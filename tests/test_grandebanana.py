@@ -1045,6 +1045,23 @@ class SettingsTests(unittest.TestCase):
         self.write({"GRANDEBANANA_NOTICE_GAP_HOURS": 0, "GRANDEBANANA_KEEPALIVE_MINUTES": 1.0})
         self.assertEqual((self.load()["GRANDEBANANA_NOTICE_GAP_HOURS"], self.load()["GRANDEBANANA_KEEPALIVE_MINUTES"]), (0, 1))
 
+    def test_the_api_script_and_its_python_come_from_the_environment_only(self):
+        """config.json must not be able to name a program for the server to run."""
+        self.write({"GRANDEBANANA_API_SCRIPT": "/tmp/other.py", "GRANDEBANANA_API_PYTHON": "/tmp/other-python",
+                    "GRANDEBANANA_PORT": 1111})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            settings = self.load()
+        self.assertEqual((settings["GRANDEBANANA_API_SCRIPT"], settings["GRANDEBANANA_API_PYTHON"], settings["GRANDEBANANA_PORT"]),
+                         ("", "", 1111))
+        self.assertIn("GRANDEBANANA_API_SCRIPT is read from the environment only", err.getvalue())
+        self.assertIn("GRANDEBANANA_API_PYTHON is read from the environment only", err.getvalue())
+        gb.configure(settings)
+        self.assertEqual((gb.API_SCRIPT, gb.API_PYTHON), (os.path.join(gb.HOME, "gemini_web_api.py"), sys.executable))
+        with contextlib.redirect_stderr(io.StringIO()):
+            gb.configure(self.load(GRANDEBANANA_API_SCRIPT="~/fake.py", GRANDEBANANA_API_PYTHON="/usr/bin/python3"))
+        self.assertEqual((gb.API_SCRIPT, gb.API_PYTHON), (os.path.expanduser("~/fake.py"), "/usr/bin/python3"))
+
     def test_unknown_setting_is_named_and_ignored(self):
         self.write({"GRANDEBANANA_COLOUR": 1})
         err = io.StringIO()

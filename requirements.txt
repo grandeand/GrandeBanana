@@ -1,2 +1,1 @@
 gemini-webapi==2.1.1
-websockets==17.4

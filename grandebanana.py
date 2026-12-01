@@ -36,17 +36,19 @@ program with a message instead of running on defaults.
                             the Python that runs this file
 """
 import argparse
-import asyncio
+import base64
 import fcntl
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -247,15 +249,103 @@ def _start_browser():
     return False
 
 
-async def _cdp_call(method):
-    import websockets
+class _Reader:
+    """Reads from a socket under one deadline for the whole DevTools call (not per read)."""
+    LIMIT = 64 << 20  # no single answer of ours comes near this
 
-    async with websockets.connect(_cdp()["webSocketDebuggerUrl"], max_size=None) as socket:
-        await socket.send(json.dumps({"id": 1, "method": method}))
+    def __init__(self, sock, deadline):
+        self.sock, self.deadline, self.buffer = sock, deadline, bytearray()
+
+    def _fill(self):
+        left = self.deadline - time.time()
+        if left <= 0:
+            raise TimeoutError("Chrome did not answer in time")
+        self.sock.settimeout(left)
+        piece = self.sock.recv(1 << 16)
+        if not piece:
+            raise ConnectionError("Chrome closed the DevTools connection")
+        self.buffer += piece
+
+    def read(self, count):
+        if count > self.LIMIT:
+            raise ConnectionError(f"a {count}-byte DevTools frame")
+        while len(self.buffer) < count:
+            self._fill()
+        data = bytes(self.buffer[:count])
+        del self.buffer[:count]
+        return data
+
+    def readline(self):
+        while b"\n" not in self.buffer:
+            if len(self.buffer) > 1 << 16:
+                raise ConnectionError("no WebSocket upgrade")
+            self._fill()
+        end = self.buffer.index(b"\n") + 1
+        line = bytes(self.buffer[:end])
+        del self.buffer[:end]
+        return line
+
+
+def _frame(opcode, payload):
+    """One masked client frame (RFC 6455)."""
+    size = len(payload)
+    if size < 126:
+        head = bytes([0x80 | opcode, 0x80 | size])
+    elif size < 65536:
+        head = bytes([0x80 | opcode, 0x80 | 126]) + size.to_bytes(2, "big")
+    else:
+        head = bytes([0x80 | opcode, 0x80 | 127]) + size.to_bytes(8, "big")
+    mask = os.urandom(4)
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+def cdp(method, params=None, timeout=20):
+    """One Chrome DevTools call on the browser endpoint of CHROME_PORT. A minimal WebSocket client (stdlib only):
+    one masked text frame out, then frames in (fragments joined, events skipped, pings answered) until the answer
+    with our id. The timeout covers the whole call."""
+    url = urllib.parse.urlsplit(_cdp()["webSocketDebuggerUrl"])
+    deadline = time.time() + timeout
+    with socket.create_connection((url.hostname, url.port or 80), timeout=min(5, timeout)) as sock:
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET {url.path or '/'} HTTP/1.1\r\nHost: {url.hostname}:{url.port or 80}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        reader = _Reader(sock, deadline)
+        status = reader.readline()
+        if b" 101" not in status:
+            raise ConnectionError(f"no WebSocket upgrade: {status[:60]!r}")
+        while reader.readline() not in (b"\r\n", b"\n", b""):
+            pass
+        sock.sendall(_frame(1, json.dumps({"id": 1, "method": method, "params": params or {}}).encode()))
+        message = b""
         while True:
-            message = json.loads(await asyncio.wait_for(socket.recv(), 15))
-            if message.get("id") == 1:
-                return message.get("result") or {}
+            first, second = reader.read(2)
+            size = second & 0x7F
+            if size == 126:
+                size = int.from_bytes(reader.read(2), "big")
+            elif size == 127:
+                size = int.from_bytes(reader.read(8), "big")
+            mask = reader.read(4) if second & 0x80 else None
+            data = reader.read(size)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            opcode = first & 0x0F
+            if opcode == 8:
+                raise ConnectionError("Chrome closed the DevTools connection")
+            if opcode == 9:
+                sock.sendall(_frame(10, data))
+                continue
+            if opcode not in (0, 1, 2):
+                continue
+            message += data
+            if len(message) > _Reader.LIMIT:
+                raise ConnectionError("an oversized DevTools message")
+            if not first & 0x80:
+                continue
+            answer, message = json.loads(message), b""
+            if answer.get("id") == 1:
+                if answer.get("error"):
+                    raise RuntimeError(str(answer["error"].get("message"))[:80])
+                return answer.get("result") or {}
 
 
 def _psid_count():
@@ -285,13 +375,13 @@ def export_cookies():
         if not _start_browser():
             return False
     try:
-        cookies = (asyncio.run(_cdp_call("Storage.getCookies")) or {}).get("cookies") or []
+        cookies = cdp("Storage.getCookies").get("cookies") or []
     except Exception:  # noqa: BLE001
         cookies = []
     finally:
         if started_here:
             try:
-                asyncio.run(_cdp_call("Browser.close"))
+                cdp("Browser.close", timeout=5)
             except Exception:  # noqa: BLE001
                 pass
             time.sleep(2)

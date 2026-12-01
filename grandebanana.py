@@ -1138,7 +1138,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _foreign(self):
+        """Why this request may come from a web page rather than a local program, or None. A page open in a browser
+        on the same machine can reach 127.0.0.1 too: a POST /draw from it could overwrite a file the server can
+        write or upload a picture it can read. Browsers send Origin and Sec-Fetch-Site, and a DNS-rebinding page
+        sends its own Host; the command-line client sends none of these. A request without any Host header (HTTP/1.0)
+        is not from a browser."""
+        host = (self.headers.get("Host") or "").lower()
+        if host and host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}", "127.0.0.1", "localhost"):
+            return "unexpected Host"
+        if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site", "none") != "none":
+            return "browser requests are refused"
+        return None
+
     def do_GET(self):  # noqa: N802
+        refused = self._foreign()
+        if refused:
+            return self._send(403, {"ok": False, "why": refused})
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/health":
             self._send(200, {"ok": True, "busy": DRAW_LOCK.locked(), "limited": limited(), "account": ACCOUNT})
@@ -1155,14 +1171,22 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"ok": False})
 
     def do_POST(self):  # noqa: N802
-        if self.headers.get("Origin") is not None:  # a browser page calling 127.0.0.1; the CLI client sends no Origin
-            return self._send(403, {"ok": False, "why": "browser requests are refused"})
+        refused = self._foreign()
+        if refused:
+            return self._send(403, {"ok": False, "why": refused})
         if self.path not in ("/draw", "/ciz"):  # /ciz: the original Turkish name
             return self._send(404, {"ok": False})
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+            return self._send(415, {"ok": False, "why": "send the request as application/json"})  # a page's form cannot
         try:
-            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            size = int(self.headers.get("Content-Length") or 0)
+            if size > 1 << 20:
+                return self._send(413, {"ok": False, "why": "request too large"})
+            if size < 0:
+                raise ValueError("negative Content-Length")
+            data = json.loads(self.rfile.read(size) or b"{}")
             prompt = str(data.get("prompt") or "").strip()
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             return self._send(400, {"ok": False, "why": "bad request"})
         if not prompt:
             return self._send(400, {"ok": False, "why": "empty prompt"})
@@ -1226,6 +1250,12 @@ def client(argv):
     request = urllib.request.Request(f"http://127.0.0.1:{PORT}/draw", data=body, headers={"Content-Type": "application/json"})
     try:
         result = json.loads(urllib.request.urlopen(request, timeout=900).read())
+    except urllib.error.HTTPError as exc:  # the server refused the request (an empty prompt): its answer says why
+        with exc:
+            try:
+                result = json.loads(exc.read())
+            except ValueError:
+                result = {"ok": False, "why": f"server: {exc}"}
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "why": f"server: {exc}"}, ensure_ascii=False))
         return 2

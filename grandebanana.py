@@ -316,7 +316,7 @@ CHROME_WAIT = 25  # seconds a started Chrome has to answer on its debugging port
 CHROME_SETTLE = 4  # seconds the start page gets to load (it refreshes the account's cookies) before they are read
 NAVIGATE_WAIT = 5  # the same for a Chrome that was already open, after it is asked to load the app
 CHROME_STARTED = []  # the Popen of the Chrome an export is running now, ended if the server is stopped meanwhile
-STORE_LOCK = threading.Lock()  # held while the cookie store is put back: the server does not exit in the middle
+STORE_LOCK = threading.Lock()  # held while the cookie store is put back: one at a time, and the server waits for it
 
 
 def _fail(kind, why):
@@ -663,11 +663,14 @@ def _end_group(pid, pgid):
         os.killpg(pgid, signal.SIGKILL)
 
 
-def _psid_count():
+def _psid_count(store=None):
+    """How many Google sign-in cookies a cookie store holds (the profile's own when none is named); -1 when it cannot
+    be read."""
     import sqlite3
 
     try:
-        db = sqlite3.connect(f"file:{PROFILE}/Default/Cookies?immutable=1", uri=True)
+        path = urllib.parse.quote(store or os.path.join(PROFILE, "Default", "Cookies"))
+        db = sqlite3.connect(f"file:{path}?immutable=1", uri=True)
         try:
             return db.execute("select count(*) from cookies where host_key like '%google.com' and name like '%PSID%'").fetchone()[0]
         finally:
@@ -681,8 +684,12 @@ STORE_SIDE_FILES = ("-journal", "-wal", "-shm")  # what SQLite keeps beside the 
 
 def _backup_store():
     """Copy the profile's cookie store and the files SQLite keeps beside it aside, before a Chrome opens the profile.
-    The copy's path, or None when there is no store yet."""
+    The copy's path, or None when there is no store yet. A copy that an earlier cookie copy left and that cannot be
+    settled yet stays the one to go back to."""
     store, backup = os.path.join(PROFILE, "Default", "Cookies"), os.path.join(STATE, ".cookies-backup")
+    settle_store_backup()
+    if os.path.exists(backup):
+        return backup
     _drop_backup(backup)
     try:
         shutil.copy2(store, backup)
@@ -718,6 +725,49 @@ def _restore_store(backup):
         else:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(store + side)
+
+
+def _profile_processes():
+    """This user's processes that name the profile: a Chrome and its helpers (the cookie store is written by one of
+    the helpers). Zombies are left out."""
+    flag = re.compile(re.escape(f"--user-data-dir={PROFILE}") + r"(?=\s|$)")
+    return [p for p in _processes() if p["uid"] == os.getuid() and flag.search(p["command"]) and not p["stat"].startswith("Z")]
+
+
+def settle_store_backup(wait=0):
+    """Deal with the copy of the cookie store that a cookie copy made before it started Chrome, once nothing has the
+    profile open any more: if sign-in cookies went missing from the store since (a Chrome that cannot open the login
+    keychain writes empty ones), the copy is put back; then the copy is removed. A cookie copy does this when it
+    ends. One that never got there (the server was stopped or killed in the middle) leaves its copy behind, so the
+    server also does it when it starts and when it is stopped, and the next cookie copy does it first.
+    "put back", "removed", "failed", or None when there is no copy or the profile is still in use (the copy stays)."""
+    backup = os.path.join(STATE, ".cookies-backup")
+    if not os.path.exists(backup):
+        return None
+    end = time.time() + wait
+    while _profile_processes():  # never while a Chrome may still write the store
+        if time.time() >= end:
+            return None
+        time.sleep(0.2)
+    with STORE_LOCK:
+        return _settle(backup)
+
+
+def _settle(backup):
+    """settle_store_backup without its checks: the caller holds STORE_LOCK and knows the profile is not in use."""
+    if not os.path.exists(backup):
+        return None
+    try:
+        if not 0 <= _psid_count() < _psid_count(backup):
+            _drop_backup(backup)
+            return "removed"
+        _restore_store(backup)
+    except OSError as exc:
+        log(chrome=f"the cookie store could not be put back: {exc}")
+        return "failed"  # the copy stays for the next try
+    _drop_backup(backup)
+    log(chrome="the sign-in cookies went missing from the profile's cookie store; the copy made before was put back")
+    return "put back"
 
 
 def _google(domain):
@@ -772,7 +822,7 @@ def _export():
     """Copy the account's Google cookies out of its Chrome profile into the jar.
     {"ok": True, ...} or {"ok": False, "kind": "login" | "chrome", "why": ...}. A Chrome started here is always ended
     before this returns; the profile's cookie store is copied aside first and put back if the sign-in cookies went
-    missing from it (a Chrome that cannot open the login keychain writes empty cookies over the profile's own)."""
+    missing from it (see settle_store_backup)."""
     if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         return _fail("chrome", "not from an SSH shell: a Chrome started there cannot open the login keychain")
     holder = chrome_holder()
@@ -795,7 +845,7 @@ def _export():
     problem = _version_problem()
     if problem:
         return _fail("chrome", problem)
-    before, backup = _psid_count(), _backup_store()
+    backup = _backup_store()
     proc, ended = None, True
     try:
         proc = _start_browser()
@@ -810,16 +860,8 @@ def _export():
             if not ended:
                 log(chrome=f"could not end the Chrome it started (pid {proc.pid})")
         CHROME_STARTED.clear()
-        if backup:
-            try:
-                if ended and 0 <= _psid_count() < before:  # never while a Chrome may still write the store
-                    with STORE_LOCK:
-                        _restore_store(backup)
-                    log(chrome="the sign-in cookies went missing from the profile's cookie store; the copy made before was put back")
-            except OSError as exc:
-                log(chrome=f"the cookie store could not be put back: {exc}")
-            finally:
-                _drop_backup(backup)
+        if backup and ended:  # otherwise the copy stays until that Chrome is gone
+            settle_store_backup(wait=3)
 
 
 # ---------------------------------------------------------------- drawing
@@ -1221,12 +1263,20 @@ def serve():
     def stopped(signum, _frame):  # launchd stops the server with SIGTERM: no export's Chrome may outlive it
         for proc in list(CHROME_STARTED):
             _signal(proc.pid, proc.pid, signal.SIGKILL)
-        STORE_LOCK.acquire(timeout=5)
+        backup = os.path.join(STATE, ".cookies-backup")
+        if os.path.exists(backup):  # the cookie copy that was running cannot settle its own copy any more
+            with contextlib.suppress(Exception):
+                end = time.time() + 3
+                while _profile_processes() and time.time() < end:
+                    time.sleep(0.1)
+                if STORE_LOCK.acquire(timeout=5) and not _profile_processes():
+                    _settle(backup)
         log(server="stopped", signal=signum)
         os._exit(0)
 
     signal.signal(signal.SIGTERM, stopped)
     close_leftover()
+    settle_store_backup(wait=3)  # a cookie copy that an earlier server could not finish
     threading.Thread(target=keeper, daemon=True).start()
     SERVER_STARTED = time.time()
     log(server="started", port=PORT, account=ACCOUNT, state=STATE, chrome=CHROME, chrome_port=CHROME_PORT,

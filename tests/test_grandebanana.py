@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import socket
 import sqlite3
@@ -78,12 +79,12 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         for proc in self.procs:  # the fakes a test started itself
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(5)
-        for p in gb._processes():  # and any a test left behind (a failing one)
-            if self.tmp in p["command"] and p["pid"] != os.getpid():
-                with contextlib.suppress(ProcessLookupError):
+        for p in gb._processes():  # and any a test left behind (a failing one); never another user's process
+            if p["uid"] == os.getuid() and self.tmp in p["command"] and p["pid"] != os.getpid():
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.kill(p["pid"], signal.SIGKILL)
         subprocess.run(["/bin/rm", "-rf", self.tmp], check=False)
 
@@ -149,6 +150,39 @@ class Base(unittest.TestCase):
             os.kill(proc.pid, signal.SIGSTOP)
             self.assertTrue(wait_until(lambda: "T" in (gb._proc_stat(proc.pid) or "")))
         return proc
+
+    def clean_env(self, **settings):
+        """The environment for a real command line: none of the GRANDEBANANA_* settings of whoever runs the tests
+        (a notice hook, say), only the ones given, on top of the temp state folder."""
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GRANDEBANANA_")}
+        return {**env, "GRANDEBANANA_STATE": self.tmp, **settings}
+
+    def cookie_store(self):
+        """A profile cookie store with two sign-in cookies, and a fake Chrome that will empty it."""
+        os.makedirs(os.path.join(gb.PROFILE, "Default"))
+        db = sqlite3.connect(os.path.join(gb.PROFILE, "Default", "Cookies"))
+        db.execute("create table cookies (host_key text, name text)")
+        db.executemany("insert into cookies values (?, ?)", [(".google.com", "__Secure-1PSID"), (".google.com", "__Secure-3PSID")])
+        db.commit()
+        db.close()
+        os.environ["FAKE_CHROME_WIPE"] = "1"
+        return os.path.join(gb.PROFILE, "Default", "Cookies-journal")
+
+    def leave_backup(self, emptied=True):
+        """What a cookie copy leaves behind when the server is killed in the middle: its copy of the cookie store,
+        and the store as the Chrome of that copy left it."""
+        self.cookie_store()
+        del os.environ["FAKE_CHROME_WIPE"]
+        store = os.path.join(gb.PROFILE, "Default", "Cookies")
+        shutil.copy2(store, self.path(".cookies-backup"))
+        if emptied:
+            db = sqlite3.connect(store)
+            db.execute("delete from cookies")
+            db.commit()
+            db.close()
+
+    def backups(self):
+        return sorted(n for n in os.listdir(self.tmp) if n.startswith(".cookies-backup"))
 
     def assertNoChrome(self):
         self.assertTrue(wait_until(lambda: gb.chrome_holder() is None, 5), f"a Chrome still holds the profile: {gb.chrome_holder()}")
@@ -325,23 +359,12 @@ class ExportTests(Base):
             handle.write("158.0.8127.36")  # what the fake reports
         self.assertTrue(gb.export_cookies()["ok"])
 
-    def cookie_store(self):
-        """A profile cookie store with two sign-in cookies, and a fake Chrome that will empty it."""
-        os.makedirs(os.path.join(gb.PROFILE, "Default"))
-        db = sqlite3.connect(os.path.join(gb.PROFILE, "Default", "Cookies"))
-        db.execute("create table cookies (host_key text, name text)")
-        db.executemany("insert into cookies values (?, ?)", [(".google.com", "__Secure-1PSID"), (".google.com", "__Secure-3PSID")])
-        db.commit()
-        db.close()
-        os.environ["FAKE_CHROME_WIPE"] = "1"
-        return os.path.join(gb.PROFILE, "Default", "Cookies-journal")
-
     def test_cookie_store_is_put_back_when_the_sign_in_cookies_vanish(self):
         journal = self.cookie_store()
         gb.export_cookies()
         self.assertEqual(gb._psid_count(), 2)
         self.assertFalse(os.path.exists(journal))  # left by the Chrome that emptied the store: not for the older store
-        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith(".cookies-backup")], [])
+        self.assertEqual(self.backups(), [])
         self.assertEqual([n for n in os.listdir(os.path.join(gb.PROFILE, "Default")) if "restore" in n], [])
         self.assertTrue(any("was put back" in str(e.get("chrome")) for e in self.lines("log.jsonl")))
 
@@ -358,8 +381,45 @@ class ExportTests(Base):
         with mock.patch.object(gb, "stop_chrome", lambda *args: real(*args) and False):
             gb.export_cookies()
         self.assertEqual((gb._psid_count(), read(journal)), (0, "left by the fake Chrome"))
-        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith(".cookies-backup")], [])
+        self.assertEqual(self.backups(), [".cookies-backup"])  # it stays until that Chrome is gone
         self.assertTrue(any("could not end the Chrome" in str(e.get("chrome")) for e in self.lines("log.jsonl")))
+        self.assertNoChrome()  # in this test it is gone after all
+        self.assertEqual((gb.settle_store_backup(), gb._psid_count(), self.backups()), ("put back", 2, []))
+
+    def test_a_copy_left_by_an_unfinished_cookie_copy_is_put_back(self):
+        self.leave_backup()
+        self.assertEqual(gb._psid_count(), 0)
+        self.assertEqual((gb.settle_store_backup(), gb._psid_count(), self.backups()), ("put back", 2, []))
+        self.assertIsNone(gb.settle_store_backup())  # nothing left to do
+
+    def test_a_copy_left_behind_is_only_removed_when_the_store_is_whole(self):
+        self.leave_backup(emptied=False)
+        before = os.stat(os.path.join(gb.PROFILE, "Default", "Cookies")).st_mtime_ns
+        self.assertEqual((gb.settle_store_backup(), gb._psid_count(), self.backups()), ("removed", 2, []))
+        self.assertEqual(os.stat(os.path.join(gb.PROFILE, "Default", "Cookies")).st_mtime_ns, before)
+
+    def test_a_copy_left_behind_waits_while_a_chrome_has_the_profile(self):
+        self.leave_backup()
+        chrome = self.start_chrome(headless=False, port=False)
+        self.assertIsNone(gb.settle_store_backup())
+        self.assertEqual((gb._psid_count(), self.backups()), (0, [".cookies-backup"]))
+        os.killpg(chrome.pid, signal.SIGKILL)
+        chrome.wait(5)
+        self.assertEqual((gb.settle_store_backup(wait=3), gb._psid_count()), ("put back", 2))
+
+    def test_the_next_cookie_copy_settles_a_copy_left_behind_first(self):
+        """It must not take a fresh copy of the emptied store in place of the good one."""
+        self.leave_backup()
+        self.assertTrue(gb.export_cookies()["ok"])
+        self.assertEqual((gb._psid_count(), self.backups()), (2, []))
+
+    def test_a_store_that_cannot_be_put_back_keeps_its_copy(self):
+        self.leave_backup()
+        with mock.patch.object(gb.os, "replace", side_effect=OSError("disk full")):
+            self.assertEqual(gb.settle_store_backup(), "failed")
+        self.assertEqual((gb._psid_count(), self.backups()), (0, [".cookies-backup"]))
+        self.assertEqual([n for n in os.listdir(os.path.join(gb.PROFILE, "Default")) if "restore" in n], [])
+        self.assertEqual((gb.settle_store_backup(), gb._psid_count()), ("put back", 2))
 
     def test_a_port_answered_by_another_program_is_never_read_or_closed(self):
         """Something answers on the port, but the Chrome just started is not the one listening there."""
@@ -766,8 +826,7 @@ class StatusTests(Base):
         self.assertEqual(health, {"ok": True, "busy": False, "limited": False, "account": "acct"})
 
     def test_real_command_line_with_settings_from_the_file_and_the_environment(self):
-        env = {name: value for name, value in os.environ.items() if not name.startswith("GRANDEBANANA_")}
-        env.update(GRANDEBANANA_STATE=self.tmp, GRANDEBANANA_CHROME=FAKE_CHROME, GRANDEBANANA_CHROME_PORT=str(self.chrome_port))
+        env = self.clean_env(GRANDEBANANA_CHROME=FAKE_CHROME, GRANDEBANANA_CHROME_PORT=str(self.chrome_port))
         with open(self.path("config.json"), "w", encoding="utf-8") as handle:
             json.dump({"GRANDEBANANA_ACCOUNT": "acct", "GRANDEBANANA_PORT": str(self.port), "GRANDEBANANA_CHROME": "/nowhere"}, handle)
         for command in ("status", "durum"):
@@ -1063,28 +1122,63 @@ class ServerTests(Base):
         except OSError:
             return False
 
-    def test_stopping_the_server_ends_the_chrome_of_a_running_export(self):
-        os.environ["FAKE_CHROME_MODE"] = "hang"
-        env = {**os.environ, "GRANDEBANANA_STATE": self.tmp, "GRANDEBANANA_ACCOUNT": "acct",
-               "GRANDEBANANA_PORT": str(self.port), "GRANDEBANANA_CHROME": FAKE_CHROME,
-               "GRANDEBANANA_CHROME_PORT": str(self.chrome_port), "GRANDEBANANA_API_SCRIPT": FAKE_API,
-               "GRANDEBANANA_API_PYTHON": sys.executable}
+    def start_server(self):
+        """The real server as its own process, with the fakes and nothing else from this environment."""
+        env = self.clean_env(GRANDEBANANA_ACCOUNT="acct", GRANDEBANANA_PORT=str(self.port), GRANDEBANANA_CHROME=FAKE_CHROME,
+                             GRANDEBANANA_CHROME_PORT=str(self.chrome_port), GRANDEBANANA_API_SCRIPT=FAKE_API,
+                             GRANDEBANANA_API_PYTHON=sys.executable)
         server = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(HERE), "grandebanana.py"), "serve"], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.procs.append(server)
         self.assertTrue(wait_until(lambda: self.health() or server.poll() is not None))
         self.assertIsNone(server.poll(), "the server did not start")
+        return server
 
+    def draw_in_the_background(self):
         def draw():
             with contextlib.suppress(OSError):
                 self.post({"Content-Type": "application/json"})
 
         threading.Thread(target=draw, daemon=True).start()
         self.assertTrue(wait_until(lambda: gb.chrome_holder() is not None), "no export started")
+
+    def test_the_server_process_takes_no_settings_from_the_tests_environment(self):
+        os.environ["GRANDEBANANA_NOTIFY_URL"] = "http://127.0.0.1:9/a-real-hook"
+        os.environ["GRANDEBANANA_NOTIFY_COMMAND"] = "/usr/bin/true"
+        self.start_server()
+        started = [e for e in self.lines("log.jsonl") if e.get("server") == "started"]
+        self.assertEqual([e["notices"] for e in started], ["log only"])
+
+    def test_stopping_the_server_ends_the_chrome_of_a_running_export(self):
+        os.environ["FAKE_CHROME_MODE"] = "hang"
+        server = self.start_server()
+        self.draw_in_the_background()
         server.send_signal(signal.SIGTERM)
         self.assertEqual(server.wait(10), 0)
         self.assertNoChrome()
         self.assertTrue(any(e.get("server") == "stopped" for e in self.lines("log.jsonl")))
+
+    def test_stopping_the_server_in_a_cookie_copy_puts_the_cookie_store_back(self):
+        """The cookie copy's own clean-up never runs when the server exits under it."""
+        self.cookie_store()  # the fake Chrome empties it at start, then hangs
+        os.environ["FAKE_CHROME_MODE"] = "hang"
+        server = self.start_server()
+        self.draw_in_the_background()
+        self.assertTrue(wait_until(lambda: gb._psid_count() == 0), "the fake Chrome did not empty the store")
+        self.assertEqual(self.backups(), [".cookies-backup"])
+        server.send_signal(signal.SIGTERM)
+        self.assertEqual(server.wait(15), 0)
+        self.assertNoChrome()
+        self.assertEqual((gb._psid_count(), self.backups()), (2, []))
+        self.assertTrue(any("was put back" in str(e.get("chrome")) for e in self.lines("log.jsonl")))
+
+    def test_server_start_puts_back_a_store_that_an_unfinished_cookie_copy_left(self):
+        """A server that was killed outright (SIGKILL, a crash) in a cookie copy: the next start settles it."""
+        self.leave_backup()
+        self.start_server()
+        self.assertTrue(wait_until(lambda: self.backups() == []))
+        self.assertEqual(gb._psid_count(), 2)
+        self.assertTrue(any("was put back" in str(e.get("chrome")) for e in self.lines("log.jsonl")))
 
     def test_login_refuses_over_ssh_and_while_a_chrome_holds_the_profile(self):
         def login():

@@ -11,6 +11,7 @@ How it works
   temporary chat each time, full-size download. Requests are drawn one at a time.
 - Chrome is only where the cookies come from: when the jar's session has turned into a guest one, headless Chrome
   opens the account's profile for a few seconds, the Google cookies are copied, and the drawing is asked again.
+  The Chrome that a copy starts is always ended again, whatever happens to it.
 - Every 30 minutes the server checks the session and rotates the cookie (KEEPALIVE).
 - `grandebanana draw "<prompt>" [--ref FILE] [--out PATH] [--ratio 9:16]` asks the server and prints one JSON line.
   Works over SSH too, since the server does the work.
@@ -24,6 +25,9 @@ program with a message instead of running on defaults.
   GRANDEBANANA_PORT         server port (default 18820)
   GRANDEBANANA_CHROME_PORT  headless Chrome debugging port (default 18821)
   GRANDEBANANA_CHROME       Chrome binary (default: /Applications/Google Chrome.app/...)
+  GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE
+                            1 lets a Chrome of another version than the one that last opened the profile open it
+                            (default: such a Chrome is refused, since it can come up signed out)
   GRANDEBANANA_KEEPALIVE_MINUTES   minutes between session checks (default 30)
   GRANDEBANANA_LIMIT_REST_MINUTES  minutes of rest after the image limit is hit (default 60)
   GRANDEBANANA_NOTICE_GAP_HOURS    one notice per kind at most this often (default 6)
@@ -35,19 +39,21 @@ program with a message instead of running on defaults.
                             optional: a command run for each notice (a string split like a shell line; in
                             config.json also a list). It gets the notice as JSON on stdin and in
                             GRANDEBANANA_NOTICE_KIND / _TITLE / _BODY
-Notices are written to the log whether or not a hook is set.
   GRANDEBANANA_API_SCRIPT, GRANDEBANANA_API_PYTHON
                             for tests: another script, or another interpreter, in place of gemini_web_api.py and
                             the Python that runs this file
+Notices are written to the log whether or not a hook is set. Details: README.md.
 """
 import argparse
 import base64
+import contextlib
 import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -68,6 +74,7 @@ DEFAULTS = {
     "GRANDEBANANA_PORT": 18820,
     "GRANDEBANANA_CHROME_PORT": 18821,
     "GRANDEBANANA_CHROME": DEFAULT_CHROME,
+    "GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE": False,
     "GRANDEBANANA_KEEPALIVE_MINUTES": 30,
     "GRANDEBANANA_LIMIT_REST_MINUTES": 60,
     "GRANDEBANANA_NOTICE_GAP_HOURS": 6,
@@ -101,7 +108,8 @@ def _coerce(name, value):
 def load_settings(environ=None):
     """The settings in force: defaults, then <state>/config.json, then the environment. SystemExit on a bad one."""
     environ = os.environ if environ is None else environ
-    state = os.path.abspath(os.path.expanduser(environ.get("GRANDEBANANA_STATE") or os.path.join(HOME, "state")))
+    # The real path: the server and the command line must name the profile alike to find the Chrome that holds it.
+    state = os.path.realpath(os.path.expanduser(environ.get("GRANDEBANANA_STATE") or os.path.join(HOME, "state")))
     path, stored = os.path.join(state, "config.json"), {}
     if os.path.isfile(path):
         try:
@@ -133,9 +141,9 @@ def configure(settings=None):
     """Set the module's paths and numbers from settings (load_settings() when None; a dict is laid over the defaults)."""
     global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, API_SCRIPT, API_PYTHON
     global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, NOTIFY_COMMAND
-    global LIMIT_REST, KEEPALIVE, NOTICE_GAP
+    global LIMIT_REST, KEEPALIVE, NOTICE_GAP, ALLOW_VERSION_CHANGE
     SETTINGS = load_settings() if settings is None else {"GRANDEBANANA_STATE": os.path.join(HOME, "state"), **DEFAULTS, **settings}
-    STATE = os.path.abspath(os.path.expanduser(SETTINGS["GRANDEBANANA_STATE"]))
+    STATE = os.path.realpath(os.path.expanduser(SETTINGS["GRANDEBANANA_STATE"]))
     ACCOUNT = SETTINGS["GRANDEBANANA_ACCOUNT"]
     if ACCOUNT != os.path.basename(ACCOUNT) or ACCOUNT[:1] in ("", ".", "-"):  # it names a folder and is passed on as an argument
         raise SystemExit(f"grandebanana: GRANDEBANANA_ACCOUNT must be a plain folder name, not {ACCOUNT!r}")
@@ -150,6 +158,7 @@ def configure(settings=None):
     PORT, CHROME_PORT = int(SETTINGS["GRANDEBANANA_PORT"]), int(SETTINGS["GRANDEBANANA_CHROME_PORT"])
     # Keep Chrome on the version the profile was signed in with: an auto-updated Chrome can come up signed out.
     CHROME = os.path.expanduser(SETTINGS["GRANDEBANANA_CHROME"])
+    ALLOW_VERSION_CHANGE = bool(SETTINGS["GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE"])
     NOTIFY_URL = SETTINGS["GRANDEBANANA_NOTIFY_URL"]
     NOTIFY_KEY_FILE = os.path.expanduser(SETTINGS["GRANDEBANANA_NOTIFY_KEY_FILE"])
     NOTIFY_KEY_HEADER = SETTINGS["GRANDEBANANA_NOTIFY_KEY_HEADER"]
@@ -257,13 +266,125 @@ def limited():
     return float(_read_json(LIMIT_FILE, {}).get("until") or 0) > time.time()
 
 
-# ---------------------------------------------------------------- Chrome: only where the cookies come from
+def session_from(answer, source):
+    """What an answer of gemini_web_api.py (draw, --check or --probe) says about the session:
+    {"state": "signed-in" | "guest" | "no-cookies" | "error", "status", "why", "source"}."""
+    status = str(answer.get("status") or "")
+    if answer.get("ok"):
+        return {"state": "signed-in", "status": status or "AVAILABLE", "source": source}
+    if status == "NO_COOKIES":
+        state = "no-cookies"
+    elif status == "INIT_ERROR" or not (status or answer.get("need_cookies")):
+        state = "error"  # the check itself could not run: no network, a changed page, a broken script
+    else:  # UNAUTHENTICATED and the like (a guest session), or the sign-in was refused
+        state = "guest"
+    return {"state": state, "status": status, "why": str(answer.get("why") or "")[:160], "source": source}
 
-def _cdp(path="json/version"):
-    return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CHROME_PORT}/{path}", timeout=3).read())
+
+# ---------------------------------------------------------------- Chrome: only where the cookies come from
+#
+# A Chrome that an export starts can be paused from outside before it answers (a memory guard sending SIGSTOP, for
+# one). An export that gave up on it and returned would leave it holding the profile for hours; later exports would
+# read stale cookies out of it and every draw would fail as a guest while the profile itself is still signed in.
+# So an export always ends the Chrome it started (on every path, a failed start included), a headless Chrome of ours
+# left over from earlier is closed and started afresh instead of being read, and a stopped or hung Chrome is named as
+# such instead of being reported as a sign-out.
+
+CHROME_WAIT = 25  # seconds a started Chrome has to answer on its debugging port
+CHROME_SETTLE = 4  # seconds the start page gets to load (it refreshes the account's cookies) before they are read
+NAVIGATE_WAIT = 5  # the same for a Chrome that was already open, after it is asked to load the app
+CHROME_STARTED = []  # the Popen of the Chrome an export is running now, ended if the server is stopped meanwhile
+STORE_LOCK = threading.Lock()  # held while the cookie store is put back: the server does not exit in the middle
+
+
+def _fail(kind, why):
+    """A failed export: kind "login" (the profile is signed out) or "chrome" (Chrome itself is the trouble)."""
+    return {"ok": False, "kind": kind, "why": why}
+
+
+def _etime(text):
+    """ps etime ([[dd-]hh:]mm:ss) in seconds."""
+    days, _, rest = text.strip().rpartition("-")
+    parts = [int(p) for p in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def _ago(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 90:
+        return f"{seconds} s"
+    if seconds < 5400:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60} min"
+
+
+def _processes():
+    """Every process as {pid, ppid, pgid, uid, stat, age, command}; [] when ps fails."""
+    try:
+        out = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,pgid=,uid=,stat=,etime=,command="], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 7:
+            continue
+        try:
+            found.append({"pid": int(parts[0]), "ppid": int(parts[1]), "pgid": int(parts[2]), "uid": int(parts[3]),
+                          "stat": parts[4], "age": _etime(parts[5]), "command": parts[6]})
+        except ValueError:
+            continue
+    return found
+
+
+def _proc_stat(pid):
+    """The ps state letters of one process (S, R, T = stopped, Z = zombie...), or None when it is gone."""
+    try:
+        out = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        return out.stdout.strip() or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def chrome_holder():
+    """The Chrome that has the account's profile open, or None:
+    {pid, pgid, stat, age, stopped: [pids of it and its helpers in state T], has_port, ours}.
+    "ours" means started by this tool (headless, on CHROME_PORT); only such a Chrome is ever closed by it.
+    Only this user's processes count: another user's process that merely names the profile cannot hold it."""
+    flag = re.compile(re.escape(f"--user-data-dir={PROFILE}") + r"(?=\s|$)")
+    port = re.compile(re.escape(f"--remote-debugging-port={CHROME_PORT}") + r"(?=\s|$)")
+    processes = [p for p in _processes() if p["uid"] == os.getuid()]
+    mains = [p for p in processes if flag.search(p["command"]) and "--type=" not in p["command"]]
+    if not mains:
+        return None
+    main = max(mains, key=lambda p: p["age"])
+    family = [p for p in processes if p["pid"] == main["pid"] or p["ppid"] == main["pid"]
+              or (main["pgid"] == main["pid"] and p["pgid"] == main["pgid"])]
+    has_port = bool(port.search(main["command"]))
+    return {"pid": main["pid"], "pgid": main["pgid"], "stat": main["stat"], "age": main["age"],
+            "stopped": sorted(p["pid"] for p in family if "T" in p["stat"]),
+            "has_port": has_port, "ours": "--headless" in main["command"] and has_port}
+
+
+def describe_chrome(holder):
+    if not holder["stopped"]:
+        state = "running"
+    elif holder["pid"] in holder["stopped"]:
+        state = "stopped (state T: paused, e.g. by a memory guard)"
+    else:
+        state = f"a helper is stopped (pid {', '.join(map(str, holder['stopped']))})"
+    return f"pid {holder['pid']}, {state}, up {_ago(holder['age'])}"
+
+
+def _cdp(path="json/version", timeout=3):
+    return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CHROME_PORT}/{path}", timeout=timeout).read())
 
 
 def _running():
+    """True when something answers as Chrome on CHROME_PORT."""
     try:
         _cdp()
         return True
@@ -271,27 +392,15 @@ def _running():
         return False
 
 
-def _user_agent():
+def _listens(pid):
+    """Whether the process pid is the one that listens on CHROME_PORT: True, False, or None when lsof cannot be asked.
+    Something answering on the port is not enough: it may be another program, or a Chrome on another profile."""
     try:
-        out = subprocess.run([CHROME, "--version"], capture_output=True, text=True, timeout=10).stdout
-        major = re.search(r"(\d+)\.", out).group(1)
+        run = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{CHROME_PORT}", "-sTCP:LISTEN", "-Fp"],
+                             capture_output=True, text=True, timeout=5)
     except Exception:  # noqa: BLE001
-        major = "158"
-    return ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
-            f"Chrome/{major}.0.0.0 Safari/537.36")
-
-
-def _start_browser():
-    subprocess.Popen(
-        [CHROME, "--headless=new", f"--user-data-dir={PROFILE}", f"--remote-debugging-port={CHROME_PORT}", "--no-first-run",
-         "--no-default-browser-check", "--window-size=1400,1000", f"--user-agent={_user_agent()}", "https://gemini.google.com/app"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    for _ in range(25):
-        time.sleep(1)
-        if _running():
-            time.sleep(4)
-            return True
-    return False
+        return None
+    return f"p{pid}" in run.stdout.split()
 
 
 class _Reader:
@@ -393,6 +502,145 @@ def cdp(method, params=None, timeout=20):
                 return answer.get("result") or {}
 
 
+def _chrome_version():
+    try:
+        out = subprocess.run([CHROME, "--version"], capture_output=True, text=True, timeout=10).stdout
+        return re.search(r"(\d+(?:\.\d+)+)", out).group(1)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def chrome_versions():
+    """(version of the Chrome in the settings, version that last opened the profile); "" where unknown."""
+    try:
+        with open(os.path.join(PROFILE, "Last Version"), encoding="utf-8") as handle:
+            last = handle.read().strip()
+    except OSError:
+        last = ""
+    return _chrome_version(), last
+
+
+def _version_problem():
+    """Why Chrome must not open the profile now, or None: it is not the version that last opened it."""
+    if ALLOW_VERSION_CHANGE:
+        return None
+    have, last = chrome_versions()
+    if last and not have:
+        return f"the version of {CHROME} could not be read, and the profile was last opened by Chrome {last}"
+    if have and last and have != last:
+        return (f"{CHROME} is Chrome {have} but the profile was last opened by Chrome {last}; a Chrome of another "
+                "version can come up signed out of the profile. Point GRANDEBANANA_CHROME at the Chrome that signed in, "
+                "or open the profile once with `grandebanana login` to go on with this one, or set "
+                "GRANDEBANANA_ALLOW_CHROME_VERSION_CHANGE=1")
+    return None
+
+
+def _user_agent():
+    major = (_chrome_version() or "158").split(".")[0]
+    return ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{major}.0.0.0 Safari/537.36")
+
+
+def _start_browser():
+    """Start the headless Chrome on the profile. Returns its Popen; the caller must end it (stop_chrome)."""
+    return subprocess.Popen(
+        [CHROME, "--headless=new", f"--user-data-dir={PROFILE}", f"--remote-debugging-port={CHROME_PORT}", "--no-first-run",
+         "--no-default-browser-check", "--window-size=1400,1000", f"--user-agent={_user_agent()}", "https://gemini.google.com/app"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _wait_for(proc):
+    """None once the Chrome just started answers on its port; otherwise why it did not."""
+    end = time.time() + CHROME_WAIT
+    while time.time() < end:
+        time.sleep(0.25)
+        code = proc.poll()
+        if code is not None:
+            return f"Chrome exited at once (exit {code}); is the profile open in another Chrome?"
+        if _running():
+            if _listens(proc.pid) is False:  # the port was taken meanwhile: never read whatever else answers on it
+                return (f"port {CHROME_PORT} is answered by another program, not by the Chrome just started "
+                        f"(pid {proc.pid}); does another install use the same GRANDEBANANA_CHROME_PORT?")
+            time.sleep(CHROME_SETTLE)
+            return None
+    stat = _proc_stat(proc.pid) or "?"
+    if "T" in stat:
+        return (f"Chrome is stopped/unresponsive (pid {proc.pid}, state T: paused, e.g. by a memory guard); "
+                f"no answer within {CHROME_WAIT} s")
+    return f"Chrome is unresponsive (pid {proc.pid}, state {stat}): no answer on port {CHROME_PORT} within {CHROME_WAIT} s"
+
+
+def _gone(pid, proc=None):
+    if proc is not None:
+        return proc.poll() is not None
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return True
+    except OSError:  # not our child
+        pass
+    stat = _proc_stat(pid)
+    return stat is None or stat.startswith("Z")
+
+
+def _signal(pid, pgid, sig):
+    """Signal Chrome's whole process group when it leads one of its own (as started here), else the one process."""
+    try:
+        if pgid and pgid == pid and pgid != os.getpgrp():
+            os.killpg(pgid, sig)
+        else:
+            os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_chrome(pid, pgid=None, proc=None):
+    """End a Chrome this tool started: Browser.close over DevTools, then SIGTERM, then SIGKILL to its process group.
+    A paused (state T) Chrome can act on nothing but SIGKILL, so it gets that at once. True once it is gone."""
+    def wait(seconds):
+        end = time.time() + seconds
+        while not _gone(pid, proc):
+            if time.time() >= end:
+                return False
+            time.sleep(0.2)
+        return True
+
+    try:
+        if _gone(pid, proc):
+            return True
+        if "T" not in (_proc_stat(pid) or ""):
+            if _listens(pid) is not False:  # never ask whatever else answers on the port to close
+                try:
+                    cdp("Browser.close", timeout=5)
+                except Exception:  # noqa: BLE001 - Chrome often drops the socket instead of answering
+                    pass
+                if wait(5):
+                    return True
+            _signal(pid, pgid, signal.SIGTERM)
+            if wait(3):
+                return True
+        _signal(pid, pgid, signal.SIGKILL)
+        return wait(5)
+    finally:
+        _end_group(pid, pgid)
+
+
+def _end_group(pid, pgid):
+    """After the main process: the helpers of a Chrome that led its own process group get two seconds to exit, a
+    paused one none, then SIGKILL. (A helper paused from outside outlives the main process otherwise.)"""
+    if not pgid or pgid != pid or pgid == os.getpgrp():
+        return
+    end = time.time() + 2
+    while True:
+        left = [p for p in _processes() if p["pgid"] == pgid and not p["stat"].startswith("Z")]
+        if not left:
+            return
+        if time.time() >= end or any("T" in p["stat"] for p in left):
+            break
+        time.sleep(0.2)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
 def _psid_count():
     import sqlite3
 
@@ -406,47 +654,76 @@ def _psid_count():
         return -1
 
 
+STORE_SIDE_FILES = ("-journal", "-wal", "-shm")  # what SQLite keeps beside the cookie store
+
+
+def _backup_store():
+    """Copy the profile's cookie store and the files SQLite keeps beside it aside, before a Chrome opens the profile.
+    The copy's path, or None when there is no store yet."""
+    store, backup = os.path.join(PROFILE, "Default", "Cookies"), os.path.join(STATE, ".cookies-backup")
+    _drop_backup(backup)
+    try:
+        shutil.copy2(store, backup)
+    except OSError:
+        return None
+    for side in STORE_SIDE_FILES:
+        with contextlib.suppress(OSError):
+            shutil.copy2(store + side, backup + side)
+    return backup
+
+
+def _drop_backup(backup):
+    for side in ("",) + STORE_SIDE_FILES:
+        with contextlib.suppress(OSError):
+            os.remove(backup + side)
+
+
+def _restore_store(backup):
+    """Put the cookie store back as it was copied. Each file is written beside its place and moved over it in one step,
+    so the store is never half written; a journal the Chrome just ended left behind goes too, since it belongs to the
+    store being replaced and would be applied to the older one at the next start. Call it only once no Chrome has
+    the profile open."""
+    store = os.path.join(PROFILE, "Default", "Cookies")
+    for side in STORE_SIDE_FILES + ("",):  # the store itself last
+        if os.path.exists(backup + side):
+            tmp = f"{store}{side}.restore-{os.getpid()}"
+            try:
+                shutil.copy2(backup + side, tmp)
+                os.replace(tmp, store + side)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(store + side)
+
+
 def _google(domain):
     """google.com itself or a subdomain of it (endswith("google.com") would also let notgoogle.com through)."""
     domain = (domain or "").lstrip(".").lower()
     return domain == "google.com" or domain.endswith(".google.com")
 
 
-def export_cookies():
-    """Copy the account's Google cookies out of its Chrome profile into the jar; True when the profile is signed in.
-    A copy of the cookie store is taken first and put back if the sign-in cookies went missing."""
-    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
-        return False
-    store = f"{PROFILE}/Default/Cookies"
-    started_here, backup, before = not _running(), None, -1
-    if started_here:
-        before = _psid_count()
-        backup = os.path.join(STATE, ".cookies-backup")
-        try:
-            shutil.copy2(store, backup)
-        except OSError:
-            backup = None
-        if not _start_browser():
-            return False
+def _copy_cookies(navigate=False):
+    """Read the Google cookies of the Chrome on CHROME_PORT into the jar. With navigate, the app is loaded once first,
+    so a Chrome that has been open for a while refreshes its sign-in before its cookies are taken."""
     try:
+        target = None
+        if navigate:
+            target = cdp("Target.createTarget", {"url": "https://gemini.google.com/app"}).get("targetId")
+            time.sleep(NAVIGATE_WAIT)
         cookies = cdp("Storage.getCookies").get("cookies") or []
-    except Exception:  # noqa: BLE001
-        cookies = []
-    finally:
-        if started_here:
+        if target:
             try:
-                cdp("Browser.close", timeout=5)
+                cdp("Target.closeTarget", {"targetId": target}, timeout=5)
             except Exception:  # noqa: BLE001
                 pass
-            time.sleep(2)
-            if backup:
-                if 0 <= _psid_count() < before:
-                    shutil.copy2(backup, store)
-                os.remove(backup)
+    except Exception as exc:  # noqa: BLE001
+        return _fail("chrome", f"Chrome did not hand over its cookies: {type(exc).__name__} {str(exc)[:80]}")
     jar = [{"name": c["name"], "value": c["value"], "domain": c.get("domain", ""), "path": c.get("path") or "/"}
            for c in cookies if _google(c.get("domain", ""))]
     if not any(c["name"] == "__Secure-1PSID" for c in jar):
-        return False
+        return _fail("login", "the Chrome profile is signed out (no __Secure-1PSID cookie)")
     folder = os.path.join(JAR_DIR, ACCOUNT)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     tmp = f"{folder}/.cookies-{os.getpid()}"
@@ -454,7 +731,68 @@ def export_cookies():
         json.dump({"cookies": jar, "rotated": time.time(), "saved": time.time(), "from": "chrome"}, handle)
     os.chmod(tmp, 0o600)
     os.replace(tmp, f"{folder}/cookies.json")
-    return True
+    return {"ok": True, "kind": "", "why": f"{len(jar)} cookies copied from Chrome"}
+
+
+def export_cookies():
+    """Copy the account's Google cookies out of its Chrome profile into the jar (see _export)."""
+    result = _export()
+    log(export="ok" if result["ok"] else "failed", why=result["why"])
+    return result
+
+
+def _export():
+    """Copy the account's Google cookies out of its Chrome profile into the jar.
+    {"ok": True, ...} or {"ok": False, "kind": "login" | "chrome", "why": ...}. A Chrome started here is always ended
+    before this returns; the profile's cookie store is copied aside first and put back if the sign-in cookies went
+    missing from it (a Chrome that cannot open the login keychain writes empty cookies over the profile's own)."""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return _fail("chrome", "not from an SSH shell: a Chrome started there cannot open the login keychain")
+    holder = chrome_holder()
+    if holder and holder["ours"]:
+        # A headless Chrome of ours that outlived its export: its cookies may be hours old, so it is never read.
+        log(chrome=f"closing a leftover headless Chrome ({describe_chrome(holder)})")
+        if not stop_chrome(holder["pid"], holder["pgid"]):
+            return _fail("chrome", f"Chrome is stopped/unresponsive and could not be closed ({describe_chrome(holder)})")
+        holder = chrome_holder()
+    if holder:
+        if holder["stopped"]:
+            return _fail("chrome", f"Chrome is stopped/unresponsive ({describe_chrome(holder)}); "
+                                   "it was not started by GrandeBanana, so it is left alone")
+        if not holder["has_port"] or not _running() or _listens(holder["pid"]) is False:  # never read whatever else answers
+            return _fail("chrome", f"the profile is open in another Chrome ({describe_chrome(holder)}) without "
+                                   f"debugging port {CHROME_PORT}; close that Chrome")
+        return _copy_cookies(navigate=True)
+    if _running():
+        return _fail("chrome", f"port {CHROME_PORT} answers but no Chrome holds the profile: another program uses it")
+    problem = _version_problem()
+    if problem:
+        return _fail("chrome", problem)
+    before, backup = _psid_count(), _backup_store()
+    proc, ended = None, True
+    try:
+        proc = _start_browser()
+        CHROME_STARTED[:] = [proc]
+        problem = _wait_for(proc)
+        return _fail("chrome", problem) if problem else _copy_cookies()
+    except OSError as exc:
+        return _fail("chrome", f"Chrome could not be started: {exc}")
+    finally:
+        if proc is not None:
+            ended = stop_chrome(proc.pid, proc.pid, proc)
+            if not ended:
+                log(chrome=f"could not end the Chrome it started (pid {proc.pid})")
+        CHROME_STARTED.clear()
+        if backup:
+            try:
+                if ended and 0 <= _psid_count() < before:  # never while a Chrome may still write the store
+                    with STORE_LOCK:
+                        _restore_store(backup)
+                    log(chrome="the sign-in cookies went missing from the profile's cookie store; the copy made before was put back")
+            except OSError as exc:
+                log(chrome=f"the cookie store could not be put back: {exc}")
+            finally:
+                _drop_backup(backup)
 
 
 # ---------------------------------------------------------------- drawing
@@ -501,16 +839,18 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
         out = os.path.abspath(os.path.expanduser(out))
         os.makedirs(os.path.dirname(out), exist_ok=True)
         jar = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
-        result = {"ok": False, "why": "not tried"}
-        for again in (False, True):
+        result, exported = {"ok": False, "why": "not tried"}, False
+        for _ in range(2):
             left = started + BUDGET - time.time()
             if left < 20:
                 result = {"ok": False, "why": "no time left"}
                 break
-            if not os.path.exists(jar) and not export_cookies():
-                result = {"ok": False, "why": "no signed-in cookies in the profile"}
-                notify("login", result["why"])
-                break
+            if not os.path.exists(jar):
+                copied, exported = export_cookies(), True
+                if not copied["ok"]:
+                    result = {"ok": False, "why": copied["why"]}
+                    notify(copied["kind"], copied["why"])
+                    break
             fd, prompt_file = tempfile.mkstemp(prefix="grandebanana-prompt-")
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
@@ -519,10 +859,17 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
                                "--budget", str(int(left))] + [arg for f in files for arg in ("--file", f)], left + 30)
             finally:
                 os.remove(prompt_file)
-            if result.get("need_cookies") and not again:
-                if export_cookies():
-                    continue
-                result = {"ok": False, "why": "the profile is signed out"}
+            if result.get("need_cookies") and not exported:
+                copied, exported = export_cookies(), True
+                if copied["ok"]:
+                    continue  # asked once more with the fresh cookies
+                result = {"ok": False, "why": copied["why"]}
+                notify(copied["kind"], copied["why"])
+            elif result.get("need_cookies") and session_from(result, "draw")["state"] == "error":
+                result = {"ok": False, "why": f"the sign-in failed after a fresh copy from Chrome: {result.get('why')}"}
+                notify("error", result["why"])
+            elif result.get("need_cookies"):  # fresh cookies from Chrome and still not signed in
+                result = {"ok": False, "why": f"still not signed in after a fresh copy from Chrome: {result.get('why')}"}
                 notify("login", result["why"])
             break
         if result.get("limit"):
@@ -538,26 +885,38 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
 
 
 def keepalive_once():
+    """Check the session, rotate its cookie and, when it has turned into a guest one, copy fresh cookies from Chrome.
+    A refresh only counts once a second check says the session is signed in. Two failures in a row send a notice."""
     if not DRAW_LOCK.acquire(blocking=False):
         return "busy"
     try:
         result = _api(["--check", ACCOUNT], 150)
-        if result.get("ok"):
+        ok, kind = bool(result.get("ok")), ""
+        if ok:
             state = f"ok/{result.get('rotation')}"
-        elif result.get("need_cookies") and export_cookies():
-            state = "refreshed from Chrome"
-        else:
-            state = f"SIGNED OUT ({str(result.get('why'))[:60]})"
-            seen = _read_json(NOTICES, {})
-            if seen.get("pending-login"):  # second failure in a row: a real sign-out
-                notify("login", str(result.get("why"))[:80])
+        elif result.get("need_cookies"):
+            copied = export_cookies()
+            if not copied["ok"]:
+                state, kind = f"refresh failed: {copied['why']}", copied["kind"]
             else:
-                seen["pending-login"] = time.time()
-                _write_json(NOTICES, seen)
-            log(keepalive=state)
-            return state
+                again = _api(["--check", ACCOUNT], 150)
+                ok = bool(again.get("ok"))
+                if ok:
+                    state = f"refreshed from Chrome (ok/{again.get('rotation')})"
+                elif session_from(again, "keepalive")["state"] == "error":
+                    state, kind = f"refreshed from Chrome but the check failed ({str(again.get('why'))[:80]})", "error"
+                else:
+                    state, kind = f"refreshed from Chrome but still not signed in ({str(again.get('why'))[:80]})", "login"
+        else:
+            state, kind = f"check failed ({str(result.get('why'))[:80]})", "error"
         seen = _read_json(NOTICES, {})
-        if seen.pop("pending-login", None) is not None:
+        if ok:
+            if seen.pop("pending-login", None) is not None:
+                _write_json(NOTICES, seen)
+        elif seen.get("pending-login"):  # the second failure in a row: a real one
+            notify(kind, state)
+        else:
+            seen["pending-login"] = time.time()
             _write_json(NOTICES, seen)
         log(keepalive=state)
         return state
@@ -600,6 +959,14 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def close_leftover():
+    """At server start: end a headless Chrome of ours that an earlier server left (stopped or killed in an export)."""
+    holder = chrome_holder()
+    if holder and holder["ours"]:
+        log(chrome=f"closing a headless Chrome left by an earlier server ({describe_chrome(holder)})")
+        stop_chrome(holder["pid"], holder["pgid"])
+
+
 def serve():
     os.makedirs(STATE, exist_ok=True)
     lock = open(os.path.join(STATE, ".serve.lock"), "w")
@@ -613,8 +980,18 @@ def serve():
             except Exception as exc:  # noqa: BLE001
                 log(keepalive=f"error {type(exc).__name__}")
 
+    def stopped(signum, _frame):  # launchd stops the server with SIGTERM: no export's Chrome may outlive it
+        for proc in list(CHROME_STARTED):
+            _signal(proc.pid, proc.pid, signal.SIGKILL)
+        STORE_LOCK.acquire(timeout=5)
+        log(server="stopped", signal=signum)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stopped)
+    close_leftover()
     threading.Thread(target=keeper, daemon=True).start()
-    log(server="started", port=PORT)
+    log(server="started", port=PORT, account=ACCOUNT, state=STATE, chrome=CHROME, chrome_port=CHROME_PORT,
+        config=SETTINGS.get("_file", ""), notices=notice_hooks() or "log only")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 
 
@@ -643,8 +1020,14 @@ def client(argv):
 
 def login():
     """Open the account's Chrome profile in a window to sign in to gemini.google.com once (or again)."""
-    if _running():
-        print(json.dumps({"ok": False, "why": "the profile's Chrome is already running; try again in a minute"}))
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        print(json.dumps({"ok": False, "why": "not from an SSH shell: a Chrome started there cannot open the login keychain "
+                                              "and can wipe the profile's cookies; run it in a Terminal window on the machine"}))
+        return 2
+    holder = chrome_holder()
+    if holder:
+        print(json.dumps({"ok": False, "why": f"a Chrome already has the profile open ({describe_chrome(holder)}); "
+                                              "quit it, or try again in a minute if it is a cookie refresh"}))
         return 2
     os.makedirs(PROFILE, exist_ok=True)
     subprocess.Popen([CHROME, f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",

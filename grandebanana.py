@@ -27,10 +27,15 @@ program with a message instead of running on defaults.
   GRANDEBANANA_KEEPALIVE_MINUTES   minutes between session checks (default 30)
   GRANDEBANANA_LIMIT_REST_MINUTES  minutes of rest after the image limit is hit (default 60)
   GRANDEBANANA_NOTICE_GAP_HOURS    one notice per kind at most this often (default 6)
-  GRANDEBANANA_NOTIFY_URL   optional: POST {"title", "body", "tag", "urgent"} here when the limit is hit or the
-                            sign-in drops
+  GRANDEBANANA_NOTIFY_URL   optional: POST {"title", "body", "tag", "urgent"} here for each notice (the limit is
+                            hit, the sign-in drops, Chrome does not answer, the session cannot be checked)
   GRANDEBANANA_NOTIFY_KEY_FILE, GRANDEBANANA_NOTIFY_KEY_HEADER
                             optional: send the file's content in that header (default "Authorization: Bearer ...")
+  GRANDEBANANA_NOTIFY_COMMAND
+                            optional: a command run for each notice (a string split like a shell line; in
+                            config.json also a list). It gets the notice as JSON on stdin and in
+                            GRANDEBANANA_NOTICE_KIND / _TITLE / _BODY
+Notices are written to the log whether or not a hook is set.
   GRANDEBANANA_API_SCRIPT, GRANDEBANANA_API_PYTHON
                             for tests: another script, or another interpreter, in place of gemini_web_api.py and
                             the Python that runs this file
@@ -41,6 +46,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -68,6 +74,7 @@ DEFAULTS = {
     "GRANDEBANANA_NOTIFY_URL": "",
     "GRANDEBANANA_NOTIFY_KEY_FILE": "",
     "GRANDEBANANA_NOTIFY_KEY_HEADER": "Authorization",
+    "GRANDEBANANA_NOTIFY_COMMAND": "",
     "GRANDEBANANA_API_SCRIPT": "",
     "GRANDEBANANA_API_PYTHON": "",
 }
@@ -86,6 +93,8 @@ def _coerce(name, value):
         if number < LOWEST.get(name, 0) or (name.endswith("PORT") and number > 65535):
             raise ValueError(f"{name} out of range")
         return number
+    if name == "GRANDEBANANA_NOTIFY_COMMAND" and isinstance(value, list):
+        return [str(v) for v in value]
     return str(value)
 
 
@@ -123,7 +132,8 @@ def load_settings(environ=None):
 def configure(settings=None):
     """Set the module's paths and numbers from settings (load_settings() when None; a dict is laid over the defaults)."""
     global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, API_SCRIPT, API_PYTHON
-    global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, LIMIT_REST, KEEPALIVE, NOTICE_GAP
+    global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, NOTIFY_COMMAND
+    global LIMIT_REST, KEEPALIVE, NOTICE_GAP
     SETTINGS = load_settings() if settings is None else {"GRANDEBANANA_STATE": os.path.join(HOME, "state"), **DEFAULTS, **settings}
     STATE = os.path.abspath(os.path.expanduser(SETTINGS["GRANDEBANANA_STATE"]))
     ACCOUNT = SETTINGS["GRANDEBANANA_ACCOUNT"]
@@ -143,6 +153,7 @@ def configure(settings=None):
     NOTIFY_URL = SETTINGS["GRANDEBANANA_NOTIFY_URL"]
     NOTIFY_KEY_FILE = os.path.expanduser(SETTINGS["GRANDEBANANA_NOTIFY_KEY_FILE"])
     NOTIFY_KEY_HEADER = SETTINGS["GRANDEBANANA_NOTIFY_KEY_HEADER"]
+    NOTIFY_COMMAND = SETTINGS["GRANDEBANANA_NOTIFY_COMMAND"]
     LIMIT_REST = int(SETTINGS["GRANDEBANANA_LIMIT_REST_MINUTES"]) * 60
     KEEPALIVE = int(SETTINGS["GRANDEBANANA_KEEPALIVE_MINUTES"]) * 60
     NOTICE_GAP = int(SETTINGS["GRANDEBANANA_NOTICE_GAP_HOURS"]) * 3600
@@ -183,28 +194,62 @@ def log(**fields):
         pass
 
 
+NOTICE_TEXT = {
+    "limit": ("GrandeBanana: image limit reached",
+              "The {account} account hit its image limit. Resting for {rest} minutes. {detail}"),
+    "login": ("GrandeBanana: Gemini sign-in dropped",
+              "The {account} Gemini session cannot sign in: {detail}. Sign in to the profile again with "
+              "`grandebanana login`."),
+    "chrome": ("GrandeBanana: Chrome does not answer", "Cookies could not be refreshed from Chrome: {detail}"),
+    "error": ("GrandeBanana: session check fails", "The Gemini session of {account} could not be checked: {detail}"),
+}
+
+
+def notice_hooks():
+    """The names of the notice hooks that are set."""
+    return [name for name, value in (("GRANDEBANANA_NOTIFY_URL", NOTIFY_URL), ("GRANDEBANANA_NOTIFY_COMMAND", NOTIFY_COMMAND))
+            if value]
+
+
 def notify(kind, detail=""):
-    """One notice per kind at most every NOTICE_GAP, only when GRANDEBANANA_NOTIFY_URL is set; never raises."""
-    if not NOTIFY_URL:
-        return
+    """Send one notice per kind at most every NOTICE_GAP through the hooks that are set (GRANDEBANANA_NOTIFY_URL,
+    GRANDEBANANA_NOTIFY_COMMAND). Every notice is logged, hook or not; a hook that failed is tried again with the
+    next notice. Never raises: a missed notice never breaks a picture."""
     try:
         seen = _read_json(NOTICES, {})
         if time.time() - float(seen.get(kind) or 0) < NOTICE_GAP:
             return
-        titles = {"limit": "GrandeBanana: image limit reached", "login": "GrandeBanana: Gemini sign-in dropped"}
-        bodies = {"limit": f"The {ACCOUNT} account hit its image limit. {detail}".strip(),
-                  "login": f"The {ACCOUNT} Gemini session cannot sign in: {detail}. Sign in to the profile again "
-                           "with `grandebanana login`."}
-        headers = {"Content-Type": "application/json"}
-        if NOTIFY_KEY_FILE:
-            with open(NOTIFY_KEY_FILE, encoding="utf-8") as handle:
-                key = handle.read().strip()
-            headers[NOTIFY_KEY_HEADER] = f"Bearer {key}" if NOTIFY_KEY_HEADER.lower() == "authorization" else key
-        body = json.dumps({"title": titles[kind], "body": bodies[kind][:300], "tag": f"grandebanana-{kind}", "urgent": True}).encode()
-        urllib.request.urlopen(urllib.request.Request(NOTIFY_URL, data=body, headers=headers), timeout=10).read()
-        seen[kind] = time.time()
-        _write_json(NOTICES, seen)
-    except Exception:  # noqa: BLE001 - a missed notice never breaks a picture
+        title, body = NOTICE_TEXT.get(kind) or NOTICE_TEXT["error"]
+        body = body.format(account=ACCOUNT, detail=detail, rest=LIMIT_REST // 60).strip()[:300]
+        payload = {"title": title, "body": body, "tag": f"grandebanana-{kind}", "urgent": True}
+        sent, errors = [], []
+        if NOTIFY_URL:
+            try:
+                headers = {"Content-Type": "application/json"}
+                if NOTIFY_KEY_FILE:
+                    with open(NOTIFY_KEY_FILE, encoding="utf-8") as handle:
+                        key = handle.read().strip()
+                    headers[NOTIFY_KEY_HEADER] = f"Bearer {key}" if NOTIFY_KEY_HEADER.lower() == "authorization" else key
+                request = urllib.request.Request(NOTIFY_URL, data=json.dumps(payload).encode(), headers=headers)
+                urllib.request.urlopen(request, timeout=10).read()
+                sent.append("url")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"url: {type(exc).__name__}")
+        if NOTIFY_COMMAND:
+            try:
+                command = shlex.split(NOTIFY_COMMAND) if isinstance(NOTIFY_COMMAND, str) else list(NOTIFY_COMMAND)
+                env = {**os.environ, "GRANDEBANANA_NOTICE_KIND": kind, "GRANDEBANANA_NOTICE_TITLE": title,
+                       "GRANDEBANANA_NOTICE_BODY": body}
+                subprocess.run(command, input=json.dumps({"kind": kind, **payload}, ensure_ascii=False), text=True,
+                               env=env, capture_output=True, timeout=20, check=True)
+                sent.append("command")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"command: {type(exc).__name__}")
+        log(notice=kind, sent=sent, errors=errors, body=body)
+        if sent or not errors:
+            seen[kind] = time.time()
+            _write_json(NOTICES, seen)
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -482,7 +527,7 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
             break
         if result.get("limit"):
             _write_json(LIMIT_FILE, {"until": time.time() + LIMIT_REST})
-            notify("limit", f"Resting for {LIMIT_REST // 60} minutes.")
+            notify("limit", str(result.get("why") or "")[:120])
         if result.get("ok"):
             result = {"ok": True, "path": out, "full": result.get("full", False), "tries": result.get("tries")}
         else:

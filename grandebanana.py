@@ -16,16 +16,24 @@ How it works
   Works over SSH too, since the server does the work.
 Cookie values are never printed or logged.
 
-Settings come from environment variables, or from <state>/config.json with the same names (environment wins):
-  GRANDEBANANA_STATE        state folder (default: ./state next to this file)
+Settings come from environment variables, or from <state>/config.json with the same names (environment wins; an
+empty value counts as not set). A config.json that cannot be read, or a value that makes no sense, stops the
+program with a message instead of running on defaults.
+  GRANDEBANANA_STATE        state folder (default: ./state next to this file; environment only)
   GRANDEBANANA_ACCOUNT      a label for the account; names the cookie jar folder (default: "default")
   GRANDEBANANA_PORT         server port (default 18820)
   GRANDEBANANA_CHROME_PORT  headless Chrome debugging port (default 18821)
   GRANDEBANANA_CHROME       Chrome binary (default: /Applications/Google Chrome.app/...)
+  GRANDEBANANA_KEEPALIVE_MINUTES   minutes between session checks (default 30)
+  GRANDEBANANA_LIMIT_REST_MINUTES  minutes of rest after the image limit is hit (default 60)
+  GRANDEBANANA_NOTICE_GAP_HOURS    one notice per kind at most this often (default 6)
   GRANDEBANANA_NOTIFY_URL   optional: POST {"title", "body", "tag", "urgent"} here when the limit is hit or the
                             sign-in drops
   GRANDEBANANA_NOTIFY_KEY_FILE, GRANDEBANANA_NOTIFY_KEY_HEADER
                             optional: send the file's content in that header (default "Authorization: Bearer ...")
+  GRANDEBANANA_API_SCRIPT, GRANDEBANANA_API_PYTHON
+                            for tests: another script, or another interpreter, in place of gemini_web_api.py and
+                            the Python that runs this file
 """
 import argparse
 import asyncio
@@ -43,40 +51,104 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = os.path.dirname(os.path.abspath(__file__))
-STATE = os.path.abspath(os.path.expanduser(os.environ.get("GRANDEBANANA_STATE") or os.path.join(HOME, "state")))
+DEFAULT_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+# ---------------------------------------------------------------- settings
+
+DEFAULTS = {
+    "GRANDEBANANA_ACCOUNT": "default",
+    "GRANDEBANANA_PORT": 18820,
+    "GRANDEBANANA_CHROME_PORT": 18821,
+    "GRANDEBANANA_CHROME": DEFAULT_CHROME,
+    "GRANDEBANANA_KEEPALIVE_MINUTES": 30,
+    "GRANDEBANANA_LIMIT_REST_MINUTES": 60,
+    "GRANDEBANANA_NOTICE_GAP_HOURS": 6,
+    "GRANDEBANANA_NOTIFY_URL": "",
+    "GRANDEBANANA_NOTIFY_KEY_FILE": "",
+    "GRANDEBANANA_NOTIFY_KEY_HEADER": "Authorization",
+    "GRANDEBANANA_API_SCRIPT": "",
+    "GRANDEBANANA_API_PYTHON": "",
+}
+LOWEST = {"GRANDEBANANA_PORT": 1, "GRANDEBANANA_CHROME_PORT": 1, "GRANDEBANANA_KEEPALIVE_MINUTES": 1}
 
 
-def _setting(name, default=""):
-    if os.environ.get(name):
-        return os.environ[name]
-    try:
-        with open(os.path.join(STATE, "config.json"), encoding="utf-8") as handle:
-            value = json.load(handle).get(name)
-    except (OSError, ValueError):
-        value = None
-    return str(value) if value not in (None, "") else default
+def _coerce(name, value):
+    """A setting's value in the type of its default; ValueError when it makes no sense."""
+    default = DEFAULTS[name]
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(default, int):
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            raise ValueError(f"{name} must be a whole number")
+        number = int(value)
+        if number < LOWEST.get(name, 0) or (name.endswith("PORT") and number > 65535):
+            raise ValueError(f"{name} out of range")
+        return number
+    return str(value)
 
 
-ACCOUNT = _setting("GRANDEBANANA_ACCOUNT", "default")
-PROFILE = os.path.join(STATE, "chrome-profile")
-JAR_DIR = os.path.join(STATE, "jar")  # gemini_web_api keeps <JAR_DIR>/<ACCOUNT>/cookies.json
-OUT = os.path.join(STATE, "out")
-LOG = os.path.join(STATE, "log.jsonl")
-NOTICES = os.path.join(STATE, "notices.json")
-LIMIT_FILE = os.path.join(STATE, "limit.json")
-API_SCRIPT = os.path.join(HOME, "gemini_web_api.py")
-PORT = int(_setting("GRANDEBANANA_PORT", "18820"))
-CHROME_PORT = int(_setting("GRANDEBANANA_CHROME_PORT", "18821"))
-# Keep Chrome on the version the profile was signed in with: an auto-updated Chrome can come up signed out.
-CHROME = os.path.expanduser(_setting("GRANDEBANANA_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
-NOTIFY_URL = _setting("GRANDEBANANA_NOTIFY_URL")
-NOTIFY_KEY_FILE = os.path.expanduser(_setting("GRANDEBANANA_NOTIFY_KEY_FILE"))
-NOTIFY_KEY_HEADER = _setting("GRANDEBANANA_NOTIFY_KEY_HEADER", "Authorization")
+def load_settings(environ=None):
+    """The settings in force: defaults, then <state>/config.json, then the environment. SystemExit on a bad one."""
+    environ = os.environ if environ is None else environ
+    state = os.path.abspath(os.path.expanduser(environ.get("GRANDEBANANA_STATE") or os.path.join(HOME, "state")))
+    path, stored = os.path.join(state, "config.json"), {}
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                stored = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"grandebanana: cannot read {path}: {exc}") from exc
+        if not isinstance(stored, dict):
+            raise SystemExit(f"grandebanana: {path} must hold one JSON object")
+        for name in stored:
+            if name not in DEFAULTS:
+                print(f"grandebanana: unknown setting {name!r} in {path} (ignored)", file=sys.stderr)
+    values = {"GRANDEBANANA_STATE": state, "_file": path if os.path.isfile(path) else ""}
+    for name, default in DEFAULTS.items():
+        source, value = "the environment", environ.get(name)
+        if not value:
+            source, value = path, stored.get(name)
+        if value is None or value == "":
+            values[name] = default
+            continue
+        try:
+            values[name] = _coerce(name, value)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"grandebanana: bad value for {name} in {source}: {value!r}") from exc
+    return values
+
+
+def configure(settings=None):
+    """Set the module's paths and numbers from settings (load_settings() when None; a dict is laid over the defaults)."""
+    global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, API_SCRIPT, API_PYTHON
+    global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, LIMIT_REST, KEEPALIVE, NOTICE_GAP
+    SETTINGS = load_settings() if settings is None else {"GRANDEBANANA_STATE": os.path.join(HOME, "state"), **DEFAULTS, **settings}
+    STATE = os.path.abspath(os.path.expanduser(SETTINGS["GRANDEBANANA_STATE"]))
+    ACCOUNT = SETTINGS["GRANDEBANANA_ACCOUNT"]
+    if ACCOUNT != os.path.basename(ACCOUNT) or ACCOUNT[:1] in ("", ".", "-"):  # it names a folder and is passed on as an argument
+        raise SystemExit(f"grandebanana: GRANDEBANANA_ACCOUNT must be a plain folder name, not {ACCOUNT!r}")
+    PROFILE = os.path.join(STATE, "chrome-profile")
+    JAR_DIR = os.path.join(STATE, "jar")  # gemini_web_api keeps <JAR_DIR>/<ACCOUNT>/cookies.json
+    OUT = os.path.join(STATE, "out")
+    LOG = os.path.join(STATE, "log.jsonl")
+    NOTICES = os.path.join(STATE, "notices.json")
+    LIMIT_FILE = os.path.join(STATE, "limit.json")
+    API_SCRIPT = os.path.expanduser(SETTINGS["GRANDEBANANA_API_SCRIPT"]) or os.path.join(HOME, "gemini_web_api.py")
+    API_PYTHON = os.path.expanduser(SETTINGS["GRANDEBANANA_API_PYTHON"]) or sys.executable
+    PORT, CHROME_PORT = int(SETTINGS["GRANDEBANANA_PORT"]), int(SETTINGS["GRANDEBANANA_CHROME_PORT"])
+    # Keep Chrome on the version the profile was signed in with: an auto-updated Chrome can come up signed out.
+    CHROME = os.path.expanduser(SETTINGS["GRANDEBANANA_CHROME"])
+    NOTIFY_URL = SETTINGS["GRANDEBANANA_NOTIFY_URL"]
+    NOTIFY_KEY_FILE = os.path.expanduser(SETTINGS["GRANDEBANANA_NOTIFY_KEY_FILE"])
+    NOTIFY_KEY_HEADER = SETTINGS["GRANDEBANANA_NOTIFY_KEY_HEADER"]
+    LIMIT_REST = int(SETTINGS["GRANDEBANANA_LIMIT_REST_MINUTES"]) * 60
+    KEEPALIVE = int(SETTINGS["GRANDEBANANA_KEEPALIVE_MINUTES"]) * 60
+    NOTICE_GAP = int(SETTINGS["GRANDEBANANA_NOTICE_GAP_HOURS"]) * 3600
+
+
 TRIES = 3
 BUDGET = 180
-LIMIT_REST = 60 * 60
-KEEPALIVE = 30 * 60
-NOTICE_GAP = 6 * 3600
+configure()
 
 DRAW_LOCK = threading.Lock()
 
@@ -246,7 +318,7 @@ def export_cookies():
 def _api(args, timeout):
     env = {**os.environ, "GRANDEBANANA_JAR_DIR": JAR_DIR}
     try:
-        run = subprocess.run([sys.executable, API_SCRIPT, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        run = subprocess.run([API_PYTHON, API_SCRIPT, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                              timeout=timeout, env=env)
         lines = (run.stdout or "").strip().splitlines()
         return json.loads(lines[-1]) if lines else {"ok": False, "broken": True, "why": f"no answer (exit {run.returncode})"}
@@ -254,6 +326,8 @@ def _api(args, timeout):
         return {"ok": False, "broken": True, "why": "timed out"}
     except ValueError:
         return {"ok": False, "broken": True, "why": "unreadable answer"}
+    except OSError as exc:
+        return {"ok": False, "broken": True, "why": f"cannot run {API_PYTHON} {API_SCRIPT}: {exc.strerror or exc}"}
 
 
 def draw(prompt, out=None, aspect=None, label="", files=()):
@@ -309,7 +383,7 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
             break
         if result.get("limit"):
             _write_json(LIMIT_FILE, {"until": time.time() + LIMIT_REST})
-            notify("limit", "Resting for an hour.")
+            notify("limit", f"Resting for {LIMIT_REST // 60} minutes.")
         if result.get("ok"):
             result = {"ok": True, "path": out, "full": result.get("full", False), "tries": result.get("tries")}
         else:

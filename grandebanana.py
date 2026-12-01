@@ -353,9 +353,18 @@ def _psid_count():
 
     try:
         db = sqlite3.connect(f"file:{PROFILE}/Default/Cookies?immutable=1", uri=True)
-        return db.execute("select count(*) from cookies where host_key like '%google.com' and name like '%PSID%'").fetchone()[0]
+        try:
+            return db.execute("select count(*) from cookies where host_key like '%google.com' and name like '%PSID%'").fetchone()[0]
+        finally:
+            db.close()
     except Exception:  # noqa: BLE001
         return -1
+
+
+def _google(domain):
+    """google.com itself or a subdomain of it (endswith("google.com") would also let notgoogle.com through)."""
+    domain = (domain or "").lstrip(".").lower()
+    return domain == "google.com" or domain.endswith(".google.com")
 
 
 def export_cookies():
@@ -390,7 +399,7 @@ def export_cookies():
                     shutil.copy2(backup, store)
                 os.remove(backup)
     jar = [{"name": c["name"], "value": c["value"], "domain": c.get("domain", ""), "path": c.get("path") or "/"}
-           for c in cookies if c.get("domain", "").endswith("google.com")]
+           for c in cookies if _google(c.get("domain", ""))]
     if not any(c["name"] == "__Secure-1PSID" for c in jar):
         return False
     folder = os.path.join(JAR_DIR, ACCOUNT)

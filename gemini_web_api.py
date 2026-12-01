@@ -1,7 +1,12 @@
 """Browserless drawing for GrandeBanana: the Gemini web app through the gemini-webapi library.
 
 Called by grandebanana.py as a subprocess, one picture per call; prints one JSON line:
-  {"ok": true} | {"ok": false, "why": ..., "limit": bool, "refused": bool, "need_cookies": bool, "broken": bool}
+  {"ok": true, "full": bool} | {"ok": false, "why": ..., "limit": bool, "refused": bool, "need_cookies": bool,
+                                "broken": bool, "status": <account status>}
+Modes: --profile/--prompt-file/--out (draw), --check <account> (keep-alive: sign in, rotate, write the jar back) and
+--probe <account> (a read-only session check for `grandebanana status`).
+"status" is the library's account status after sign-in (AVAILABLE, UNAUTHENTICATED for a guest session, ...) or one
+of NO_COOKIES, AUTH_ERROR and INIT_ERROR, so a session that signed out can be told from a check that could not run.
 Runs in the repo's .venv. Tested with Python 3.13.
 
 - The account's cookies live in <GRANDEBANANA_JAR_DIR>/<account>/cookies.json (0600). The whole Google jar is
@@ -20,12 +25,16 @@ Runs in the repo's .venv. Tested with Python 3.13.
   with 1536x2752. full_size() sends that; if it fails the preview is kept and "full": false says so.
 - Every attempt is a fresh temporary chat; a refusal is asked again until `tries` or the budget runs out; a quota
   notice ends at once (limit). Cookie values are never printed or logged.
+- It relies on library internals (client._batch_execute, get_rich_content_field, the c8o8Fe payload, the cookie
+  cache files), so the library version is pinned in requirements.txt.
 """
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,10 +66,15 @@ def save_jar(profile, cookies, rotated):
     folder = os.path.dirname(jar_file(profile))
     os.makedirs(folder, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=folder, prefix=".cookies-")
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump({"cookies": cookies, "rotated": rotated, "saved": time.time()}, handle)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, jar_file(profile))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"cookies": cookies, "rotated": rotated, "saved": time.time()}, handle)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, jar_file(profile))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 _BLOCKS = []  # the info blocks of the pictures in the last answer, caught while the library parses it
@@ -118,12 +132,18 @@ async def full_size(client, image):
     return None
 
 
+def is_google(domain):
+    """google.com itself or a subdomain of it (endswith("google.com") would also let notgoogle.com through)."""
+    domain = (domain or "").lstrip(".").lower()
+    return domain == "google.com" or domain.endswith(".google.com")
+
+
 def merged(old, session_jar):
     """The stored jar with every value the session holds now laid over it (same name, domain and path)."""
     out = {(c["name"], c.get("domain", ""), c.get("path", "/")): dict(c) for c in old}
     for c in session_jar:
         domain = c.domain or ""
-        if not domain.endswith("google.com"):
+        if not is_google(domain):
             continue
         key = (c.name, domain, c.path or "/")
         out[key] = {"name": c.name, "value": c.value, "domain": domain, "path": c.path or "/"}
@@ -135,7 +155,7 @@ async def draw(profile, prompt, out, tries, budget, files=()):
     cookies, rotated = load_jar(profile)
     values = {c["name"]: c["value"] for c in cookies}
     if not values.get("__Secure-1PSID"):
-        return {"ok": False, "need_cookies": True, "why": "no cookies stored"}
+        return {"ok": False, "need_cookies": True, "status": "NO_COOKIES", "why": "no cookies stored"}
     os.environ["GEMINI_COOKIE_PATH"] = os.path.dirname(jar_file(profile))
     from gemini_webapi import GeminiClient
     from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError, UsageLimitExceededError
@@ -151,13 +171,14 @@ async def draw(profile, prompt, out, tries, budget, files=()):
         try:
             await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), 90)
         except AuthError as exc:
-            return {"ok": False, "need_cookies": True, "why": f"sign-in refused: {str(exc)[:120]}"}
+            return {"ok": False, "need_cookies": True, "status": "AUTH_ERROR", "why": f"sign-in refused: {str(exc)[:120]}"}
         except Exception as exc:  # noqa: BLE001 - a 400 hang, a changed page: fresh cookies once, then the browser
-            return {"ok": False, "need_cookies": True, "broken": True, "why": f"init: {type(exc).__name__} {str(exc)[:120]}"}
+            return {"ok": False, "need_cookies": True, "broken": True, "status": "INIT_ERROR",
+                    "why": f"init: {type(exc).__name__} {str(exc)[:120]}"}
         status = getattr(client.account_status, "name", str(client.account_status))
         if status != "AVAILABLE":
             signed_in = False
-            return {"ok": False, "need_cookies": True, "why": f"session is not signed in ({status})"}
+            return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})"}
         signed_in = True
         if time.time() - rotated > ROTATE_EVERY:
             try:
@@ -234,7 +255,7 @@ async def check(profile):
     cookies, rotated = load_jar(profile)
     values = {c["name"]: c["value"] for c in cookies}
     if not values.get("__Secure-1PSID"):
-        return {"ok": False, "need_cookies": True, "why": "no cookies stored"}
+        return {"ok": False, "need_cookies": True, "status": "NO_COOKIES", "why": "no cookies stored"}
     os.environ["GEMINI_COOKIE_PATH"] = os.path.dirname(jar_file(profile))
     from gemini_webapi import GeminiClient
     from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
@@ -246,7 +267,7 @@ async def check(profile):
         await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), 90)
         status = getattr(client.account_status, "name", str(client.account_status))
         if status != "AVAILABLE":
-            return {"ok": False, "need_cookies": True, "why": f"session is not signed in ({status})"}
+            return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})"}
         rotation = "skipped"
         try:
             if await asyncio.wait_for(rotate_1psidts(client._live_client), 30):
@@ -254,9 +275,54 @@ async def check(profile):
         except Exception as exc:  # noqa: BLE001
             rotation = type(exc).__name__
         save_jar(profile, merged(cookies, client._live_client.cookies.jar), rotated)
-        return {"ok": True, "rotation": rotation}
+        return {"ok": True, "status": status, "rotation": rotation}
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "need_cookies": True, "why": f"init: {type(exc).__name__} {str(exc)[:100]}"}
+        return {"ok": False, "need_cookies": True, "status": "INIT_ERROR", "why": f"init: {type(exc).__name__} {str(exc)[:100]}"}
+    finally:
+        try:
+            await client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def probe(profile):
+    """Read-only session check for `grandebanana status`: sign in with the stored jar and report the account status.
+    Nothing is rotated and nothing in the jar folder is written. The library keeps its own cookie cache in that folder
+    (.cached_cookies_*.json, written by client.close() and deleted when a cached session turns out a guest), so the
+    probe gets a temporary copy of that cache, which it may read and change, and which is removed afterwards."""
+    cookies, _ = load_jar(profile)
+    values = {c["name"]: c["value"] for c in cookies}
+    if not values.get("__Secure-1PSID"):
+        return {"ok": False, "status": "NO_COOKIES", "why": "no cookies stored"}
+    scratch = tempfile.mkdtemp(prefix="grandebanana-probe-")
+    try:
+        folder = os.path.dirname(jar_file(profile))
+        for name in os.listdir(folder):
+            if name.startswith(".cached_cookies_"):
+                shutil.copy2(os.path.join(folder, name), scratch)
+        os.environ["GEMINI_COOKIE_PATH"] = scratch
+        return await _probe(cookies, values)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+async def _probe(cookies, values):
+    from gemini_webapi import GeminiClient
+    from gemini_webapi.exceptions import AuthError
+
+    client = GeminiClient(values["__Secure-1PSID"], values.get("__Secure-1PSIDTS"))
+    for c in cookies:
+        client._cookies.set(c["name"], c["value"], domain=c.get("domain") or ".google.com", path=c.get("path") or "/")
+    try:
+        await asyncio.wait_for(client.init(timeout=30, auto_close=False, auto_refresh=False, verbose=False), 40)
+        status = getattr(client.account_status, "name", str(client.account_status))
+        if status != "AVAILABLE":
+            return {"ok": False, "status": status, "why": f"session is not signed in ({status})"}
+        return {"ok": True, "status": status}
+    except AuthError as exc:
+        return {"ok": False, "status": "AUTH_ERROR", "why": f"sign-in refused: {str(exc)[:120]}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "status": "INIT_ERROR", "why": f"init: {type(exc).__name__} {str(exc)[:100]}"}
     finally:
         try:
             await client.close()
@@ -265,12 +331,20 @@ async def check(profile):
 
 
 def main():
+    if "--probe" in sys.argv:
+        profile = sys.argv[sys.argv.index("--probe") + 1]
+        try:
+            result = asyncio.run(probe(profile))
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "status": "INIT_ERROR", "why": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return
     if "--check" in sys.argv:
         profile = sys.argv[sys.argv.index("--check") + 1]
         try:
             result = asyncio.run(check(profile))
         except Exception as exc:  # noqa: BLE001
-            result = {"ok": False, "need_cookies": True, "why": f"{type(exc).__name__}: {str(exc)[:120]}"}
+            result = {"ok": False, "need_cookies": True, "status": "INIT_ERROR", "why": f"{type(exc).__name__}: {str(exc)[:120]}"}
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return
     parser = argparse.ArgumentParser()

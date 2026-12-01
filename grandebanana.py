@@ -881,8 +881,27 @@ def _api(args, timeout):
         return {"ok": False, "broken": True, "why": f"cannot run {API_PYTHON} {API_SCRIPT}: {exc.strerror or exc}"}
 
 
+def out_problem(out):
+    """Why a picture must not be written to this path, or None. The path is part of the request and the server writes
+    where it is told, so: only a .jpg or .jpeg, and inside the state folder only under out/ (never over the settings,
+    the cookie jar or the Chrome profile). Symlinks are followed before the path is judged."""
+    real = os.path.realpath(out)
+    if not all(os.path.splitext(path)[1].lower() in (".jpg", ".jpeg") for path in (out, real)):
+        return f"the output must be a .jpg or .jpeg file, not {out}"
+    state, pictures = os.path.realpath(STATE), os.path.realpath(OUT)
+    if os.path.commonpath([real, state]) == state and os.path.commonpath([real, pictures]) != pictures:
+        return f"inside the state folder a picture can only go under {OUT}, not to {out}"
+    return None
+
+
 def draw(prompt, out=None, aspect=None, label="", files=()):
     """{"ok": True, "path": ...} or {"ok": False, "why": ...}. One at a time."""
+    if out:
+        out = os.path.abspath(os.path.expanduser(str(out)))
+        problem = out_problem(out)
+        if problem:
+            log(label=label, ok=False, why=problem, seconds=0)
+            return {"ok": False, "why": problem}
     with DRAW_LOCK:
         started = time.time()  # the budget starts when this request's turn comes, not while it waits in the queue
         if limited():
@@ -905,7 +924,6 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
         if not out:
             slug = re.sub(r"[^a-z0-9]+", "-", (label or prompt[:40]).lower()).strip("-")[:40] or "image"
             out = os.path.join(OUT, f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}.jpg")
-        out = os.path.abspath(os.path.expanduser(out))
         os.makedirs(os.path.dirname(out), exist_ok=True)
         jar = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
         result, exported, answer = {"ok": False, "why": "not tried"}, False, {}
@@ -1288,7 +1306,9 @@ def client(argv):
     # Each option also answers to its original Turkish name (ciz --cikti --oran --etiket --referans).
     parser = argparse.ArgumentParser(prog="grandebanana draw")
     parser.add_argument("prompt", nargs="?", help="the prompt; read from stdin when left out")
-    parser.add_argument("--out", "--cikti", dest="out", help="where to save the picture (.jpg); default <state>/out/")
+    parser.add_argument("--out", "--cikti", dest="out",
+                        help="where to save the picture: a .jpg or .jpeg, anywhere but the state folder outside its out/; "
+                             "default <state>/out/")
     parser.add_argument("--ratio", "--oran", dest="ratio", help="e.g. 9:16, 16:9, 1:1; Gemini picks when left out")
     parser.add_argument("--label", "--etiket", dest="label", default="", help="a short name for the log (project)")
     parser.add_argument("--ref", "--referans", dest="ref", action="append", default=[],

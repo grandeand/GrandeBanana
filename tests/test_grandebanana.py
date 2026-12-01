@@ -607,6 +607,37 @@ class DrawTests(Base):
         self.assertIn("reference not found", result["why"])
         self.assertEqual(self.api_calls("draw"), [])
 
+    def test_the_output_is_a_jpg_and_inside_the_state_folder_only_under_out(self):
+        """The path comes with the request: it must not reach the settings, the jar, the profile or the program."""
+        self.write_jar("signed-in-0")
+        outside = os.path.realpath(tempfile.mkdtemp(prefix="gb-out-"))
+        self.addCleanup(subprocess.run, ["/bin/rm", "-rf", outside], check=False)
+        os.makedirs(self.path("out"))
+        os.symlink("out", self.path("pictures"))  # another name for the pictures folder, as an install may have
+        os.symlink(self.path("jar", "acct", "cookies.json"), os.path.join(outside, "link.jpg"))
+        os.symlink(self.path("jar"), os.path.join(outside, "folder"))
+        refused = [self.path("config.json"), self.path("x.jpg"), self.path("jar", "acct", "x.jpg"),
+                   self.path("chrome-profile", "Default", "x.jpg"), self.path("out", "..", "jar", "x.jpg"),
+                   os.path.join(outside, "link.jpg"), os.path.join(outside, "folder", "x.jpg"),
+                   os.path.join(outside, "x.png"), os.path.join(outside, "x"), os.path.join(gb.HOME, "grandebanana.py")]
+        for out in refused:
+            with self.subTest(out):
+                result = gb.draw("a red fox", out=out)
+                self.assertFalse(result["ok"])
+                self.assertRegex(result["why"], "must be a .jpg or .jpeg file|inside the state folder")
+                self.assertFalse(os.path.lexists(out) and not os.path.islink(out) and out != os.path.join(gb.HOME, "grandebanana.py"))
+        self.assertEqual((self.api_calls("draw"), self.jar_psid()), ([], "signed-in-0"))
+        self.assertFalse(os.path.exists(self.path("chrome-profile")))  # not even its folder was made
+        allowed = [self.path("out", "a.jpg"), self.path("out", "sub", "b.JPG"), self.path("pictures", "bot", "c.jpg"),
+                   os.path.join(outside, "d.jpeg")]
+        for out in allowed:
+            with self.subTest(out):
+                self.assertEqual(gb.draw("a red fox", out=out), {"ok": True, "path": out, "full": True, "tries": 1})
+                self.assertTrue(os.path.isfile(out))
+        self.assertTrue(os.path.isfile(self.path("out", "bot", "c.jpg")))  # where the other name leads
+        default = gb.draw("a red fox", label="proj")
+        self.assertEqual((default["ok"], os.path.dirname(default["path"])), (True, self.path("out")))
+
     def test_cookie_values_stay_out_of_logs_and_answers(self):
         self.write_jar(SECRET)
         answer = self.draw()
@@ -668,7 +699,7 @@ class StatusTests(Base):
 
     def test_reports_last_draws_keepalive_export_and_limit(self):
         self.write_jar("guest-0")
-        gb.draw("a fox", out=self.path("fox.jpg"), label="proj")
+        gb.draw("a fox", out=self.path("out", "fox.jpg"), label="proj")
         gb.keepalive_once()
         gb._write_json(gb.LIMIT_FILE, {"until": time.time() + 600})
         report = gb.status_report()
@@ -1044,9 +1075,9 @@ class ServerTests(Base):
         self.serve()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = gb.client(["a fox", "--out", self.path("p", "fox.jpg"), "--ratio", "16:9", "--label", "proj"])
+            code = gb.client(["a fox", "--out", self.path("out", "p", "fox.jpg"), "--ratio", "16:9", "--label", "proj"])
         answer = json.loads(out.getvalue())
-        self.assertEqual((code, answer["ok"], answer["path"]), (0, True, self.path("p", "fox.jpg")))
+        self.assertEqual((code, answer["ok"], answer["path"]), (0, True, self.path("out", "p", "fox.jpg")))
         self.assertEqual(self.lines("log.jsonl")[-1]["label"], "proj")
 
     def test_turkish_names_and_the_prompt_on_stdin(self):
@@ -1054,9 +1085,9 @@ class ServerTests(Base):
         self.serve()
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO("a fox\n")):
-            code = gb.client(["--etiket", "bot", "--cikti", self.path("p", "fox.jpg"), "--oran", "9:16"])
+            code = gb.client(["--etiket", "bot", "--cikti", self.path("out", "p", "fox.jpg"), "--oran", "9:16"])
         answer = json.loads(out.getvalue())
-        self.assertEqual((code, answer["ok"], answer["path"]), (0, True, self.path("p", "fox.jpg")))
+        self.assertEqual((code, answer["ok"], answer["path"]), (0, True, self.path("out", "p", "fox.jpg")))
         self.assertEqual(self.lines("log.jsonl")[-1]["label"], "bot")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -1064,6 +1095,19 @@ class ServerTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("reference not found", json.loads(out.getvalue())["why"])
         self.assertEqual(len(self.api_calls("draw")), 1)
+
+    def test_a_refused_output_path_is_an_answer(self):
+        self.write_jar("signed-in-0")
+        self.serve()
+        with open(self.path("config.json"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        for argv in (["a fox", "--out", self.path("config.json")], ["a fox", "--cikti", self.path("jar", "acct", "cookies.jpg")]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = gb.client(argv)
+            answer = json.loads(out.getvalue())
+            self.assertEqual((code, answer["ok"]), (1, False), answer)
+        self.assertEqual((read(self.path("config.json")), self.api_calls("draw")), ("{}", []))
 
     def test_empty_prompt_is_refused(self):
         self.serve()

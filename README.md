@@ -49,7 +49,8 @@ signed-in Google session.
 ```
 
 - `--ratio`: 9:16, 16:9, 1:1 and so on. Gemini picks when left out.
-- `--out`: the `.jpg` to write. Default: `state/out/<time>-<label>.jpg`.
+- `--out`: the file to write, a `.jpg` or `.jpeg`. Default: `state/out/<time>-<label>.jpg`. Inside the state folder
+  only `state/out/` can be written to; any other path there, or another extension, is refused.
 - `--ref`: an input picture, repeatable. Use it to edit a picture or to draw from one (style, character or product
   reference). The path is on the machine the server runs on.
 - `--label`: a short name that shows in the log.
@@ -174,6 +175,10 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
 The server has no authentication. Any process on the machine can ask it to draw (using the
 account's quota), have it write a `.jpg` to any path that user can write, and upload local pictures to Gemini
 through `--ref`. Run it only on a machine you trust.
+
+The output path is judged after symlinks are followed: it must end in `.jpg` or `.jpeg`, and inside the state
+folder it must lie under `out/`. So a request cannot write over the settings, the cookie jar, the Chrome profile
+or the program itself.
 
 Requests from a web page are refused, since a page open in a browser on the same machine can reach `127.0.0.1` too:
 403 for a request with an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` that is not

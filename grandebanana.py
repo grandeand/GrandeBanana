@@ -15,6 +15,9 @@ How it works
 - Every 30 minutes the server checks the session and rotates the cookie (KEEPALIVE).
 - `grandebanana draw "<prompt>" [--ref FILE] [--out PATH] [--ratio 9:16]` asks the server and prints one JSON line.
   Works over SSH too, since the server does the work.
+- `grandebanana status` prints one JSON report: whether the session is signed in right now (a real, read-only
+  check), the last draw, the last keep-alive and cookie copy, whether a Chrome holds the profile, the limit rest and
+  the jar's age. The server keeps the latest of each in <state>/last.json.
 Cookie values are never printed or logged.
 
 Settings come from environment variables, or from <state>/config.json with the same names (environment wins; an
@@ -60,6 +63,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -139,7 +143,7 @@ def load_settings(environ=None):
 
 def configure(settings=None):
     """Set the module's paths and numbers from settings (load_settings() when None; a dict is laid over the defaults)."""
-    global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, API_SCRIPT, API_PYTHON
+    global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, STATUS_FILE, API_SCRIPT, API_PYTHON
     global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, NOTIFY_COMMAND
     global LIMIT_REST, KEEPALIVE, NOTICE_GAP, ALLOW_VERSION_CHANGE
     SETTINGS = load_settings() if settings is None else {"GRANDEBANANA_STATE": os.path.join(HOME, "state"), **DEFAULTS, **settings}
@@ -153,6 +157,7 @@ def configure(settings=None):
     LOG = os.path.join(STATE, "log.jsonl")
     NOTICES = os.path.join(STATE, "notices.json")
     LIMIT_FILE = os.path.join(STATE, "limit.json")
+    STATUS_FILE = os.path.join(STATE, "last.json")  # the latest draw, good draw, keep-alive, session check and export
     API_SCRIPT = os.path.expanduser(SETTINGS["GRANDEBANANA_API_SCRIPT"]) or os.path.join(HOME, "gemini_web_api.py")
     API_PYTHON = os.path.expanduser(SETTINGS["GRANDEBANANA_API_PYTHON"]) or sys.executable
     PORT, CHROME_PORT = int(SETTINGS["GRANDEBANANA_PORT"]), int(SETTINGS["GRANDEBANANA_CHROME_PORT"])
@@ -173,6 +178,11 @@ BUDGET = 180
 configure()
 
 DRAW_LOCK = threading.Lock()
+STATUS_LOCK = threading.Lock()
+PROBE_LOCK = threading.Lock()
+PROBE_FRESH = 60  # seconds a session check stays good enough for `grandebanana status`
+EXPORTING = threading.Event()
+SERVER_STARTED = 0.0
 
 
 # ---------------------------------------------------------------- small helpers
@@ -264,6 +274,18 @@ def notify(kind, detail=""):
 
 def limited():
     return float(_read_json(LIMIT_FILE, {}).get("until") or 0) > time.time()
+
+
+def remember(**events):
+    """Keep the latest event of each kind in STATUS_FILE, for `grandebanana status`."""
+    with STATUS_LOCK:
+        data = _read_json(STATUS_FILE, {})
+        for name, value in events.items():
+            data[name] = {"at": time.time(), **value}
+        try:
+            _write_json(STATUS_FILE, data)
+        except OSError:
+            pass
 
 
 def session_from(answer, source):
@@ -736,7 +758,12 @@ def _copy_cookies(navigate=False):
 
 def export_cookies():
     """Copy the account's Google cookies out of its Chrome profile into the jar (see _export)."""
-    result = _export()
+    EXPORTING.set()
+    try:
+        result = _export()
+    finally:
+        EXPORTING.clear()
+    remember(export={"ok": result["ok"], "kind": result.get("kind", ""), "why": result["why"]})
     log(export="ok" if result["ok"] else "failed", why=result["why"])
     return result
 
@@ -839,7 +866,7 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
         out = os.path.abspath(os.path.expanduser(out))
         os.makedirs(os.path.dirname(out), exist_ok=True)
         jar = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
-        result, exported = {"ok": False, "why": "not tried"}, False
+        result, exported, answer = {"ok": False, "why": "not tried"}, False, {}
         for _ in range(2):
             left = started + BUDGET - time.time()
             if left < 20:
@@ -859,6 +886,7 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
                                "--budget", str(int(left))] + [arg for f in files for arg in ("--file", f)], left + 30)
             finally:
                 os.remove(prompt_file)
+            answer = result
             if result.get("need_cookies") and not exported:
                 copied, exported = export_cookies(), True
                 if copied["ok"]:
@@ -879,7 +907,14 @@ def draw(prompt, out=None, aspect=None, label="", files=()):
             result = {"ok": True, "path": out, "full": result.get("full", False), "tries": result.get("tries")}
         else:
             result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "refused", "tries")}
-        log(label=label, ok=result["ok"], why=result.get("why", ""), seconds=round(time.time() - started, 1),
+        seconds = round(time.time() - started, 1)
+        events = {"draw": {"ok": result["ok"], "why": result.get("why", ""), "label": label, "seconds": seconds}}
+        if result["ok"]:
+            events["good_draw"] = {"label": label, "seconds": seconds, "path": out, "full": result.get("full")}
+        if answer.get("ok") or answer.get("need_cookies"):
+            events["session"] = session_from(answer, "draw")
+        remember(**events)
+        log(label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds,
             path=result.get("path", ""), full=result.get("full"), refs=len(files), prompt=prompt[:120])
         return result
 
@@ -891,7 +926,7 @@ def keepalive_once():
         return "busy"
     try:
         result = _api(["--check", ACCOUNT], 150)
-        ok, kind = bool(result.get("ok")), ""
+        ok, kind, last = bool(result.get("ok")), "", result
         if ok:
             state = f"ok/{result.get('rotation')}"
         elif result.get("need_cookies"):
@@ -899,7 +934,7 @@ def keepalive_once():
             if not copied["ok"]:
                 state, kind = f"refresh failed: {copied['why']}", copied["kind"]
             else:
-                again = _api(["--check", ACCOUNT], 150)
+                again = last = _api(["--check", ACCOUNT], 150)
                 ok = bool(again.get("ok"))
                 if ok:
                     state = f"refreshed from Chrome (ok/{again.get('rotation')})"
@@ -918,10 +953,178 @@ def keepalive_once():
         else:
             seen["pending-login"] = time.time()
             _write_json(NOTICES, seen)
+        remember(keepalive={"ok": ok, "state": state}, session=session_from(last, "keepalive"))
         log(keepalive=state)
         return state
     finally:
         DRAW_LOCK.release()
+
+
+# ---------------------------------------------------------------- status (`grandebanana status`)
+
+def _when(ts):
+    return {"at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)), "ago": _ago(time.time() - ts)} if ts else {}
+
+
+def _event(data, name):
+    event = dict(data.get(name) or {})
+    return {**_when(float(event.pop("at", 0) or 0)), **event} if event else None
+
+
+def probe_session():
+    """A real, read-only session check (gemini_web_api.py --probe): no rotation, no jar write, no draw lock."""
+    started = time.time()
+    session = session_from(_api(["--probe", ACCOUNT], 60), "probe")
+    with STATUS_LOCK:
+        data = _read_json(STATUS_FILE, {})
+        newer = data.get("session")
+        if newer and float(newer.get("at") or 0) > started:  # a draw or keep-alive learned more meanwhile
+            return newer
+        data["session"] = {"at": time.time(), **session}
+        with contextlib.suppress(OSError):
+            _write_json(STATUS_FILE, data)
+        return data["session"]
+
+
+def jar_info():
+    """Age and origin of the cookie jar; never a cookie value."""
+    path = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return {"exists": False}
+    data = _read_json(path, {})
+    names = {c.get("name") for c in data.get("cookies") or [] if isinstance(c, dict)}
+    saved = float(data.get("saved") or mtime)
+    return {"exists": True, **_when(saved), "age_s": int(time.time() - saved), "from": data.get("from") or "session",
+            "cookies": len(names), "signed_in_cookie": "__Secure-1PSID" in names}
+
+
+def chrome_info():
+    have, last = chrome_versions()
+    binary = {"binary": CHROME, "version": have or None, "profile_version": last or None,
+              "version_ok": None if not (have and last) else have == last or ALLOW_VERSION_CHANGE}
+    exporting = EXPORTING.is_set()
+    holder = chrome_holder()
+    exporting = exporting or EXPORTING.is_set()
+    if not holder:
+        return {"holds_profile": False, **binary}
+    info = {"holds_profile": True, "pid": holder["pid"], "state": "stopped" if holder["stopped"] else "running",
+            "ours": holder["ours"], "up": _ago(holder["age"]), "detail": describe_chrome(holder), **binary}
+    if not holder["stopped"]:
+        info["answers"] = _running()
+    if holder["ours"] and not exporting:
+        info["leftover"] = True  # an export ends its Chrome; this one outlived it
+    return info
+
+
+def status_report(probe=True, force=False, server=None):
+    """Everything `grandebanana status` shows. "ok", "busy", "limited" and "account" are what /health says: "ok" means
+    the server answered. "ready" is True only when a draw can start now with a session known to be signed in."""
+    server = server or {"up": True, "pid": os.getpid(), "port": PORT, **({"since": _when(SERVER_STARTED)["at"]} if SERVER_STARTED else {})}
+    data = _read_json(STATUS_FILE, {})
+    busy = bool(server["up"] and DRAW_LOCK.locked())
+    session, note = data.get("session"), ""
+    stale = not session or force or time.time() - float(session.get("at") or 0) >= PROBE_FRESH
+    if not probe or not server["up"]:
+        note = "not checked now; the last known state is shown"
+    elif busy:
+        note = "a draw is running: not checked now; the last known state is shown"
+    elif stale:
+        asked = time.time()
+        with PROBE_LOCK:  # one check at a time; a caller that waited takes the result of the check it waited for
+            session = _read_json(STATUS_FILE, {}).get("session")
+            at = float((session or {}).get("at") or 0)
+            if not session or (at < asked and (force or time.time() - at >= PROBE_FRESH)):
+                session = probe_session()
+    session = dict(session or {"state": "unknown"})
+    seen = float(session.pop("at", 0) or 0)
+    session = {**_when(seen), **session, **({"note": note} if note else {})}
+
+    until = float(_read_json(LIMIT_FILE, {}).get("until") or 0)
+    limit = {"resting": until > time.time()}
+    if limit["resting"]:
+        limit.update(until=_when(until)["at"], left=_ago(until - time.time()))
+    jar, chrome = jar_info(), chrome_info()
+
+    problems, warnings = [], []
+    if not server["up"]:
+        problems.append(f"the server is not running ({server.get('why', 'no answer')})")
+    if limit["resting"]:
+        problems.append(f"image limit reached, resting until {limit['until']}")
+    if not jar.get("signed_in_cookie"):
+        problems.append("no signed-in cookies stored (the next draw copies them from Chrome)")
+    if session["state"] == "guest":
+        problems.append(f"session: guest ({session.get('why') or session.get('status')}); the next draw or keep-alive "
+                        "copies fresh cookies from Chrome")
+    elif session["state"] != "signed-in":
+        problems.append(f"session: {session['state']}" + (f" ({session['why']})" if session.get("why") else ""))
+    elif time.time() - seen > KEEPALIVE + 300:  # older than a keep-alive should allow: not evidence for now
+        problems.append(f"session: last seen signed in {session['ago']} ago and not checked since")
+    if chrome["holds_profile"] and (chrome["state"] == "stopped" or chrome.get("leftover") or not chrome.get("answers", True)):
+        warnings.append(f"Chrome holds the profile: {chrome['detail']}" + (" (left over from an export)" if chrome.get("leftover") else ""))
+    if chrome["version_ok"] is False:
+        warnings.append(f"cookie refresh is refused: Chrome {chrome['version']} is not the {chrome['profile_version']} "
+                        "that last opened the profile")
+    if not os.path.exists(CHROME):
+        warnings.append(f"no Chrome at {CHROME}: cookies cannot be refreshed")
+    if NOTIFY_URL and NOTIFY_KEY_FILE and not os.access(NOTIFY_KEY_FILE, os.R_OK):
+        warnings.append(f"GRANDEBANANA_NOTIFY_KEY_FILE {NOTIFY_KEY_FILE} cannot be read: notices to GRANDEBANANA_NOTIFY_URL will fail")
+    keepalive = _event(data, "keepalive")
+    if keepalive and not keepalive.get("ok"):
+        warnings.append(f"last keep-alive failed: {keepalive.get('state')}")
+    return {
+        "ok": bool(server["up"]),
+        "busy": busy,
+        "limited": limit["resting"],
+        "account": ACCOUNT,
+        **({} if server["up"] else {"why": f"server: {server.get('why', 'no answer')}"}),
+        "ready": not problems,
+        "summary": "ready" if not problems else "not ready: " + "; ".join(problems),
+        "warnings": warnings,
+        "notices": notice_hooks() or "log only",
+        "server": {**server, "busy": busy},
+        "session": session,
+        "last_good_draw": _event(data, "good_draw"),
+        "last_draw": _event(data, "draw"),
+        "keepalive": keepalive,
+        "last_export": _event(data, "export"),
+        "chrome": chrome,
+        "limit": limit,
+        "jar": jar,
+    }
+
+
+def status_command(argv):
+    # --hizli and --yokla: the Turkish names of --fast and --check.
+    parser = argparse.ArgumentParser(prog="grandebanana status",
+                                     description='One JSON report. Exit 0 when the server answered ("ready" says whether it can '
+                                                 "draw now), 2 when it did not.")
+    parser.add_argument("--fast", "--hizli", dest="fast", action="store_true",
+                        help="do not check the session now; show the last known state")
+    parser.add_argument("--check", "--yokla", dest="check", action="store_true",
+                        help="check the session now even when the last check is fresh")
+    args = parser.parse_args(argv)
+    query = "?fast=1" if args.fast else "?check=1" if args.check else ""
+    try:
+        report = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/status{query}", timeout=150).read())
+    except urllib.error.HTTPError as exc:
+        with exc:
+            body = exc.read()
+        if exc.code == 404:  # an older server without /status: up, but it cannot tell more than /health
+            report = status_report(probe=False, server={"up": True, "port": PORT, "note": "an older server without /status: restart it"})
+            with contextlib.suppress(Exception):
+                health = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read())
+                report.update({name: health[name] for name in ("busy", "limited", "account") if name in health})
+        else:
+            try:
+                report = json.loads(body)
+            except ValueError:
+                report = {"ok": True, "ready": False, "summary": f"not ready: the server answered {exc.code}", "server": {"up": True}}
+    except Exception as exc:  # noqa: BLE001
+        report = status_report(probe=False, server={"up": False, "port": PORT, "why": str(exc)[:120]})
+    print(json.dumps(report, ensure_ascii=False, indent=1 if sys.stdout.isatty() else None))
+    return 0 if report.get("ok") else 2
 
 
 # ---------------------------------------------------------------- server and client
@@ -936,8 +1139,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):  # noqa: N802
-        if self.path == "/health":
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/health":
             self._send(200, {"ok": True, "busy": DRAW_LOCK.locked(), "limited": limited(), "account": ACCOUNT})
+        elif url.path in ("/status", "/durum"):  # /durum, ?hizli and ?yokla: the Turkish names
+            query = urllib.parse.parse_qs(url.query)
+            try:
+                report = status_report(probe="fast" not in query and "hizli" not in query,
+                                       force="check" in query or "yokla" in query)
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, {"ok": True, "ready": False, "server": {"up": True, "port": PORT},
+                                        "summary": f"not ready: the status report failed ({type(exc).__name__}: {str(exc)[:80]})"})
+            self._send(200, report)
         else:
             self._send(404, {"ok": False})
 
@@ -968,6 +1181,7 @@ def close_leftover():
 
 
 def serve():
+    global SERVER_STARTED
     os.makedirs(STATE, exist_ok=True)
     lock = open(os.path.join(STATE, ".serve.lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one server
@@ -990,6 +1204,7 @@ def serve():
     signal.signal(signal.SIGTERM, stopped)
     close_leftover()
     threading.Thread(target=keeper, daemon=True).start()
+    SERVER_STARTED = time.time()
     log(server="started", port=PORT, account=ACCOUNT, state=STATE, chrome=CHROME, chrome_port=CHROME_PORT,
         config=SETTINGS.get("_file", ""), notices=notice_hooks() or "log only")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
@@ -1038,8 +1253,8 @@ def login():
 
 
 USAGE = ('usage: grandebanana draw "<prompt>" [--ref picture.jpg] [--out file.jpg] [--ratio 9:16] [--label project]\n'
-         "       grandebanana status | grandebanana login | grandebanana serve\n"
-         "       (Turkish aliases: ciz, durum, --referans, --cikti, --oran, --etiket)")
+         "       grandebanana status [--fast | --check] | grandebanana login | grandebanana serve\n"
+         "       (Turkish aliases: ciz, durum, --referans, --cikti, --oran, --etiket, --hizli, --yokla)")
 
 
 def main():
@@ -1051,12 +1266,7 @@ def main():
     if command == "login":
         return login()
     if command in ("status", "durum"):
-        try:
-            print(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read().decode())
-        except Exception as exc:  # noqa: BLE001
-            print(json.dumps({"ok": False, "why": f"server: {exc}"}))
-            return 2
-        return 0
+        return status_command(sys.argv[2:])
     print(USAGE)
     return 2
 

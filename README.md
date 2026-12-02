@@ -53,7 +53,9 @@ signed-in Google session.
 - `--out`: the file to write, a `.jpg` or `.jpeg`. Default: `state/out/<time>-<label>.jpg`. Inside the state folder
   only `state/out/` can be written to; any other path there, or another extension, is refused.
 - `--ref`: an input picture, repeatable. Use it to edit a picture or to draw from one (style, character or product
-  reference). The path is on the machine the server runs on.
+  reference). The path is on the machine the server runs on. A `.jpg`, `.jpeg`, `.png`, `.webp`, `.heic` or `.gif`
+  file; from inside the state folder only a picture under `state/out/` is taken, anything else there, or another
+  extension, is refused.
 - `--label`: a short name that shows in the log.
 - `--via`: `auto` (default: the library, and the real Gemini page in Chrome when the library cannot draw the
   request), `api` (the library only) or `chrome` (the page only).
@@ -154,7 +156,8 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
   a hang are asked again after a pause, and a request the library still cannot draw goes to the real page:
   headless Chrome opens the account's profile for that one request, `gemini_web_chrome.py` switches temporary
   chat on, attaches the input pictures, types the prompt and saves the picture with the page's own Download
-  button, and Chrome is ended again (about 30 seconds in all, about 1 GB of memory while it runs). What Gemini
+  button, and Chrome is ended again (about 30 seconds in all; that Chrome holds 1.5 to 1.8 GB of memory while it
+  runs, the library about 60 MB). What Gemini
   refuses in its own words, a quota notice and a signed-out profile are not taken to the page: it would say the
   same.
 - Chrome also supplies the cookies. Copied cookies turn into a guest session after 30 minutes to a few hours; when
@@ -203,7 +206,9 @@ through `--ref`. Run it only on a machine you trust.
 
 The output path is judged after symlinks are followed: it must end in `.jpg` or `.jpeg`, and inside the state
 folder it must lie under `out/`. So a request cannot write over the settings, the cookie jar, the Chrome profile
-or the program itself.
+or the program itself. An input picture (`--ref`) is judged the same way: a picture extension, both on the name
+given and on the file it leads to, and from inside the state folder only a file under `out/`. So a request cannot
+have the settings, the cookie jar or a file of the Chrome profile uploaded under a picture's name.
 
 Requests from a web page are refused, since a page open in a browser on the same machine can reach `127.0.0.1` too:
 403 for a request with an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` that is not
@@ -261,7 +266,7 @@ python3 -m unittest discover -s tests
 
 Standard library only: no network beyond 127.0.0.1, no real Chrome, no account. `tests/fake_chrome.py` stands in
 for Chrome (it can pause itself, hang, exit, or ignore being closed), `tests/fake_api.py` for `gemini_web_api.py`
-and `tests/fake_page.py` for `gemini_web_chrome.py`; every cookie value in the tests is made up. The 157 tests
+and `tests/fake_page.py` for `gemini_web_chrome.py`; every cookie value in the tests is made up. The 162 tests
 take about two minutes. What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
 `./grandebanana draw "a red apple" --via chrome` (and once with `--ref`).
 

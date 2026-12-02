@@ -5,8 +5,8 @@ It answers `--version`, and otherwise serves the two things GrandeBanana uses on
 GET /json/version and a DevTools WebSocket (Storage.getCookies, Target.createTarget/closeTarget, Browser.close).
 Behaviour comes from the environment it is started with:
   FAKE_CHROME_MODE     ok (default) | stop (SIGSTOP itself at once, as a memory guard would) | stop-later (answer,
-                       then SIGSTOP itself after FAKE_CHROME_STOP_AFTER seconds) | exit (exit 3 at once) |
-                       hang (never listen) | stubborn (ignore Browser.close and SIGTERM)
+                       then SIGSTOP itself FAKE_CHROME_STOP_AFTER seconds after the first answer) |
+                       exit (exit 3 at once) | hang (never listen) | stubborn (ignore Browser.close and SIGTERM)
   FAKE_CHROME_VERSION  what --version prints (default 158.0.0.0)
   FAKE_CHROME_COOKIES  a JSON file with the cookie list Storage.getCookies hands out (default: none)
   FAKE_CHROME_LOG      a file that gets one JSON line per start and per DevTools call
@@ -99,6 +99,7 @@ class Handler(socketserver.BaseRequestHandler):
                                f"ws://127.0.0.1:{self.server.server_address[1]}/devtools/browser/fake"}).encode()
             sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
                          + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            stop_later()
         else:
             sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 
@@ -147,6 +148,19 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+STOPPING = threading.Event()
+
+
+def stop_later():
+    """stop-later: the pause comes FAKE_CHROME_STOP_AFTER seconds after the first answer on the port. (Counted from
+    the start instead, it came before a slow machine had asked at all, and the test saw a Chrome that never
+    answered rather than one that paused after answering.)"""
+    if os.environ.get("FAKE_CHROME_MODE") == "stop-later" and not STOPPING.is_set():
+        STOPPING.set()
+        delay = float(os.environ.get("FAKE_CHROME_STOP_AFTER", "1"))
+        threading.Timer(delay, lambda: os.kill(os.getpid(), signal.SIGSTOP)).start()
+
+
 def main():
     if "--version" in sys.argv:
         print(f"Google Chrome {os.environ.get('FAKE_CHROME_VERSION', '158.0.0.0')}")
@@ -178,9 +192,6 @@ def main():
         return 0
     port = int(arg("remote-debugging-port", "0"))
     server = Server(("127.0.0.1", port), Handler)
-    if mode == "stop-later":
-        delay = float(os.environ.get("FAKE_CHROME_STOP_AFTER", "1"))
-        threading.Timer(delay, lambda: os.kill(os.getpid(), signal.SIGSTOP)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

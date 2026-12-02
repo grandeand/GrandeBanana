@@ -968,6 +968,22 @@ def out_problem(out):
     return None
 
 
+REF_TYPES = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif")  # what a request may name as an input picture
+
+
+def ref_problem(path):
+    """Why a file must not be sent to Gemini as an input picture, or None. The path is part of the request and the
+    server uploads what it is told, so: only a picture file, and from inside the state folder only one under out/
+    (never the settings, the cookie jar or the Chrome profile). Symlinks are followed before the path is judged."""
+    real = os.path.realpath(path)
+    if not all(os.path.splitext(name)[1].lower() in REF_TYPES for name in (path, real)):
+        return f"an input picture must be a {', '.join(REF_TYPES[:-1])} or {REF_TYPES[-1]} file, not {path}"
+    state, pictures = os.path.realpath(STATE), os.path.realpath(OUT)
+    if os.path.commonpath([real, state]) == state and os.path.commonpath([real, pictures]) != pictures:
+        return f"inside the state folder an input picture can only come from {OUT}, not from {path}"
+    return None
+
+
 def _draw_api(text, out, files, started, page_next=False):
     """The request through the library, with fresh cookies from Chrome once when it asks for them.
     (result with the script's flags, the script's last answer). With page_next the first attempt that hangs ends
@@ -1031,6 +1047,10 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
             log(label=label, ok=False, why=result["why"], seconds=0)
             return result
         files = [os.path.abspath(os.path.expanduser(str(f))) for f in (files or [])]
+        problem = next((why for why in map(ref_problem, files) if why), None)  # before anything is said about the file
+        if problem:
+            log(label=label, ok=False, why=problem, seconds=0)
+            return {"ok": False, "why": problem}
         missing = [f for f in files if not os.path.isfile(f)]
         if missing:
             result = {"ok": False, "why": f"reference not found on the server machine: {missing[0]}"}

@@ -463,6 +463,18 @@ class AttemptTests(Case):
             result = asyncio.run(api.draw("acct", "a cat", self.out, tries=3, budget=120, hang_tries=1))
         self.assert_has(result, ok=False, broken=True, tries=3)
 
+    def test_a_sign_in_that_does_not_answer_in_time_is_broken_and_not_a_lost_sign_in(self):
+        """Slow is not signed out: asking for fresh cookies would open the profile's Chrome for nothing."""
+        async def slow_init(self, **kwargs):
+            await asyncio.sleep(30)
+
+        real_wait_for = asyncio.wait_for  # the sign-in's own limit is 90 s; here it is cut to a moment
+        with mock.patch.object(sys.modules["gemini_webapi"].GeminiClient, "init", slow_init), \
+                mock.patch.object(api.asyncio, "wait_for", lambda coro, limit: real_wait_for(coro, 0.2)):
+            result = self.draw(tries=1, budget=60)
+        self.assert_has(result, ok=False, broken=True, status="INIT_ERROR", log=["init hang"])
+        self.assertNotIn("need_cookies", result)
+
     def test_input_pictures_get_the_longer_limit(self):
         self.lib.answers = [0.6, 0.6]
         with mock.patch.object(api, "ATTEMPT_SECONDS", 0.2), mock.patch.object(api, "ATTEMPT_SECONDS_FILES", 0.4):

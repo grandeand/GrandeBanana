@@ -238,6 +238,8 @@ async def attempt(profile, prompt, out, files, left):
     try:
         try:
             await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), min(90, max(left - 5, 10)))
+        except asyncio.TimeoutError:  # slow is not signed out: no fresh cookies (that would open the profile's Chrome)
+            return {"ok": False, "broken": True, "status": "INIT_ERROR", "why": "init: no answer in time", "note": "init hang"}
         except AuthError as exc:
             return {"ok": False, "need_cookies": True, "status": "AUTH_ERROR", "why": f"sign-in refused: {str(exc)[:120]}", "note": "auth"}
         except Exception as exc:  # noqa: BLE001 - a 400 hang, a changed page: fresh cookies once, then the browser
@@ -249,7 +251,7 @@ async def attempt(profile, prompt, out, files, left):
         signed_in = True
         if time.time() - rotated > ROTATE_EVERY:
             try:
-                if await asyncio.wait_for(rotate_1psidts(client._live_client), 30):
+                if await asyncio.wait_for(rotate_1psidts(client._live_client), 10):
                     rotated = time.time()
             except Exception:  # noqa: BLE001 - the drawing still works with the cookies it has
                 pass
@@ -271,7 +273,7 @@ async def attempt(profile, prompt, out, files, left):
             data = None
             try:
                 try:
-                    data = await asyncio.wait_for(full_size(client, response.images[0]), 90)
+                    data = await asyncio.wait_for(full_size(client, response.images[0]), 30)  # 7-11 s measured
                 except Exception:  # noqa: BLE001 - the preview below is still a picture
                     data = None
                 if data:
@@ -424,9 +426,14 @@ def main():
     parser.add_argument("--tries", type=int, default=4)
     parser.add_argument("--budget", type=float, default=150)
     parser.add_argument("--file", action="append", default=[], help="an input picture (repeatable)")
+    parser.add_argument("--attempt-seconds", type=float, default=None,
+                        help="one attempt's time limit for the answer (default: ATTEMPT_SECONDS)")
     parser.add_argument("--hang-tries", type=int, default=None,
                         help="give up after this many attempts that ran into their time limit (default: no limit of its own)")
     args = parser.parse_args()
+    global ATTEMPT_SECONDS, ATTEMPT_SECONDS_FILES
+    if args.attempt_seconds:
+        ATTEMPT_SECONDS = ATTEMPT_SECONDS_FILES = args.attempt_seconds
     with open(args.prompt_file, encoding="utf-8") as handle:
         prompt = handle.read()
     try:

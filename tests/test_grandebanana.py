@@ -614,10 +614,63 @@ class DrawTests(Base):
         self.assertEqual(len(self.api_calls("draw")), 1)
         self.assertEqual(self.notices(), ["limit"])
 
+    def outside(self):
+        """A folder that is not in the state folder (the tests' temp folder is the state folder itself)."""
+        folder = os.path.realpath(tempfile.mkdtemp(prefix="gb-ref-"))
+        self.addCleanup(subprocess.run, ["/bin/rm", "-rf", folder], check=False)
+        return folder
+
     def test_missing_reference(self):
-        result = self.draw(files=[self.path("nope.jpg")])
+        result = self.draw(files=[os.path.join(self.outside(), "nope.jpg")])
         self.assertIn("reference not found", result["why"])
         self.assertEqual(self.api_calls("draw"), [])
+
+    def test_an_input_picture_is_a_picture_and_inside_the_state_folder_only_from_out(self):
+        """The path comes with the request and the file is uploaded to Gemini: never the settings, the jar or the
+        profile, under whatever name; out_problem's mirror."""
+        self.write_jar("signed-in-0")
+        outside = self.outside()
+        os.makedirs(self.path("out", "bot"))
+        os.makedirs(self.path("chrome-profile", "Default"))
+        os.symlink("out", self.path("pictures"))  # another name for the pictures folder, as an install may have
+        with open(self.path("config.json"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        pictures = [self.path("x.jpg"), self.path("chrome-profile", "Default", "x.png"), self.path("jar", "acct", "x.jpg"),
+                    self.path("out", "a.jpg"), self.path("out", "bot", "b.PNG"), os.path.join(outside, "c.jpeg"),
+                    os.path.join(outside, "d.webp"), os.path.join(outside, "e.heic"), os.path.join(outside, "f.gif")]
+        for name in pictures + [os.path.join(outside, "notes.txt"), os.path.join(outside, "plain")]:
+            with open(name, "wb") as handle:
+                handle.write(b"\xff\xd8\xff")
+        os.symlink(self.path("jar", "acct", "cookies.json"), os.path.join(outside, "link.jpg"))  # a picture's name on the jar
+        os.symlink(self.path("jar"), os.path.join(outside, "folder"))
+        os.symlink(self.path("x.jpg"), os.path.join(outside, "inside.jpg"))  # a picture, but one in the state folder
+        os.symlink(os.path.join(outside, "notes.txt"), os.path.join(outside, "notes.jpg"))
+        refused = [self.path("config.json"), self.path("jar", "acct", "cookies.json"), self.path("x.jpg"),
+                   self.path("jar", "acct", "x.jpg"), self.path("chrome-profile", "Default", "x.png"),
+                   self.path("out", "..", "jar", "acct", "x.jpg"), self.path("jar", "acct", "nope.jpg"),
+                   os.path.join(outside, "link.jpg"), os.path.join(outside, "folder", "acct", "x.jpg"),
+                   os.path.join(outside, "inside.jpg"), os.path.join(outside, "notes.jpg"),
+                   os.path.join(outside, "notes.txt"), os.path.join(outside, "plain"), os.path.join(gb.HOME, "grandebanana.py")]
+        for ref in refused:
+            with self.subTest(ref):
+                result = self.draw(files=[os.path.join(outside, "c.jpeg"), ref])  # one bad file refuses the request
+                self.assertFalse(result["ok"])
+                self.assertRegex(result["why"], "an input picture must be a .jpg|inside the state folder an input picture")
+        self.assertEqual((self.api_calls("draw"), self.page_calls()), ([], []))
+        self.assertNotIn("not found", " ".join(row.get("why", "") for row in self.lines("log.jsonl")))  # nothing about what exists
+        allowed = [self.path("out", "a.jpg"), self.path("out", "bot", "b.PNG"), self.path("pictures", "bot", "b.PNG"),
+                   os.path.join(outside, "c.jpeg"), os.path.join(outside, "d.webp"), os.path.join(outside, "e.heic"),
+                   os.path.join(outside, "f.gif")]
+        for ref in allowed:
+            with self.subTest(ref):
+                self.assertTrue(self.draw(files=[ref])["ok"])
+        self.assertEqual(len(self.api_calls("draw")), len(allowed))
+        self.assertEqual(self.jar_psid(), "signed-in-0")
+
+    def test_the_page_gets_no_input_picture_from_the_state_folder_either(self):
+        self.write_jar("signed-in-0")
+        self.assertIn("inside the state folder", self.draw(files=[self.path("jar", "acct", "cookies.jpg")], via="chrome")["why"])
+        self.assertEqual((self.page_calls(), self.chrome_starts()), ([], []))
 
     def test_the_output_is_a_jpg_and_inside_the_state_folder_only_under_out(self):
         """The path comes with the request: it must not reach the settings, the jar, the profile or the program."""
@@ -705,7 +758,9 @@ class PageDrawTests(Base):
 
     def test_input_pictures_go_to_the_page(self):
         self.write_jar("signed-in-0")
-        ref = self.path("ref.jpg")
+        folder = os.path.realpath(tempfile.mkdtemp(prefix="gb-ref-"))  # not in the state folder: refused from there
+        self.addCleanup(subprocess.run, ["/bin/rm", "-rf", folder], check=False)
+        ref = os.path.join(folder, "ref.jpg")
         with open(ref, "wb") as handle:
             handle.write(b"\xff\xd8\xff")
         self.plan(draw=[dict(NOTICE)])
@@ -1316,7 +1371,7 @@ class ServerTests(Base):
         self.assertEqual(self.lines("log.jsonl")[-1]["label"], "bot")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = gb.client(["a fox", "--referans", self.path("nope.jpg"), "--etiket", "bot"])
+            code = gb.client(["a fox", "--referans", self.path("out", "nope.jpg"), "--etiket", "bot"])  # out/: allowed, missing
         self.assertEqual(code, 1)
         self.assertIn("reference not found", json.loads(out.getvalue())["why"])
         self.assertEqual(len(self.api_calls("draw")), 1)

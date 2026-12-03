@@ -78,6 +78,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# Chrome on macOS clones its whole app bundle (~1.5 GB) into the user temp folder at every start and deletes it
+# only on a clean Browser.close; a Chrome ended by a signal leaves the clone behind (1,600+ piled up on the server
+# by 4 Dec 2026). This switch turns the clone off.
+NO_CLONE = "--disable-features=MacAppCodeSignClone"
 
 # ---------------------------------------------------------------- settings
 
@@ -584,7 +588,7 @@ def _user_agent():
 def _start_browser():
     """Start the headless Chrome on the profile. Returns its Popen; the caller must end it (stop_chrome)."""
     return subprocess.Popen(
-        [CHROME, "--headless=new", f"--user-data-dir={PROFILE}", f"--remote-debugging-port={CHROME_PORT}", "--no-first-run",
+        [CHROME, "--headless=new", NO_CLONE, f"--user-data-dir={PROFILE}", f"--remote-debugging-port={CHROME_PORT}", "--no-first-run",
          "--no-default-browser-check", "--window-size=1400,1000", f"--user-agent={_user_agent()}", "https://gemini.google.com/app"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -1475,7 +1479,7 @@ def login():
                                               "quit it, or try again in a minute if it is a cookie refresh"}))
         return 2
     os.makedirs(PROFILE, exist_ok=True)
-    subprocess.Popen([CHROME, f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
+    subprocess.Popen([CHROME, NO_CLONE, f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
                       "https://gemini.google.com/app"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     print("Sign in to Google in the window that opened, check that Gemini answers, then quit that Chrome window.")

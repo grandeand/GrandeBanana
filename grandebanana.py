@@ -1,7 +1,9 @@
 """GrandeBanana: a small local image server on top of the Gemini web app (Google AI Pro / Ultra subscription).
 
-One Google account, one Chrome profile, one queue. Programs (or you) send a prompt and get back the path of a
-full-size picture (1536x2752 for 9:16, about 2752x1536 for 16:9).
+One Google account, one Chrome profile, one queue per server. Programs (or you) send a prompt and get back the path
+of a full-size picture (1536x2752 for 9:16, about 2752x1536 for 16:9). Several accounts run as several servers (one
+state folder, port and launchd job each), listed in a pool file; the command line then sends each picture to an idle
+account (see "Several accounts" below).
 
 How it works
 - `grandebanana.py serve` runs under launchd in the GUI session, listening on 127.0.0.1:PORT. It must not be started
@@ -54,6 +56,24 @@ program with a message instead of running on defaults.
                             (environment only: config.json cannot name a program for the server to run in their
                             place)
 Notices are written to the log whether or not a hook is set. Details: README.md.
+
+Several accounts
+- One server per account, each with its own state folder (config.json with its own GRANDEBANANA_ACCOUNT,
+  GRANDEBANANA_PORT and GRANDEBANANA_CHROME_PORT), Chrome profile and launchd job. One Google account is never in
+  two of them.
+- The pool file (GRANDEBANANA_POOL, environment only; default pool.json next to this file) lists their state
+  folders: {"instances": ["state", "state-second"]} (relative to the pool file's folder, or absolute). Two instances
+  that share an account, a state folder or a port stop the command with a message.
+- `grandebanana draw` without --account sends the picture to an idle account: one that answers, is not resting
+  after its limit, is signed in and has the fewest pictures in the last 5 hours; when all are busy, the one with
+  the shortest queue. When that account hits its limit, turns out signed out or does not answer, the next one gets
+  the request. `--account NAME` (`--hesap`) sends it to that account only. The answer names the "account".
+  This happens when the command's own state folder is in the pool and GRANDEBANANA_STATE is not set; with
+  GRANDEBANANA_STATE set the command talks to that server only, as before.
+- `grandebanana status` reports every account of the pool ("accounts"), `--account NAME` one of them.
+- `grandebanana login --account NAME` opens that account's profile. A new instance's state folder may hold an empty
+  file named awaiting-login: until the profile is signed in, its server neither starts Chrome nor sends notices,
+  and the pool passes it over.
 """
 import argparse
 import base64
@@ -74,6 +94,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = os.path.dirname(os.path.abspath(__file__))
@@ -162,7 +183,7 @@ def configure(settings=None):
     """Set the module's paths and numbers from settings (load_settings() when None; a dict is laid over the defaults)."""
     global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, STATUS_FILE, API_SCRIPT, API_PYTHON
     global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, NOTIFY_COMMAND
-    global LIMIT_REST, KEEPALIVE, NOTICE_GAP, ALLOW_VERSION_CHANGE, CHROME_DRAW, CHROME_SCRIPT
+    global LIMIT_REST, KEEPALIVE, NOTICE_GAP, ALLOW_VERSION_CHANGE, CHROME_DRAW, CHROME_SCRIPT, AWAIT_FILE, USAGE_FILE
     SETTINGS = load_settings() if settings is None else {"GRANDEBANANA_STATE": os.path.join(HOME, "state"), **DEFAULTS, **settings}
     STATE = os.path.realpath(os.path.expanduser(SETTINGS["GRANDEBANANA_STATE"]))
     ACCOUNT = SETTINGS["GRANDEBANANA_ACCOUNT"]
@@ -175,6 +196,8 @@ def configure(settings=None):
     NOTICES = os.path.join(STATE, "notices.json")
     LIMIT_FILE = os.path.join(STATE, "limit.json")
     STATUS_FILE = os.path.join(STATE, "last.json")  # the latest draw, good draw, keep-alive, session check and export
+    AWAIT_FILE = os.path.join(STATE, "awaiting-login")  # a new instance whose profile has not been signed in yet
+    USAGE_FILE = os.path.join(STATE, "usage.json")  # today's requests, pictures, failures and limit hits
     API_SCRIPT = os.path.expanduser(SETTINGS["GRANDEBANANA_API_SCRIPT"]) or os.path.join(HOME, "gemini_web_api.py")
     API_PYTHON = os.path.expanduser(SETTINGS["GRANDEBANANA_API_PYTHON"]) or sys.executable
     CHROME_SCRIPT = os.path.expanduser(SETTINGS["GRANDEBANANA_CHROME_SCRIPT"]) or os.path.join(HOME, "gemini_web_chrome.py")
@@ -205,6 +228,9 @@ PROBE_LOCK = threading.Lock()
 PROBE_FRESH = 60  # seconds a session check stays good enough for `grandebanana status`
 EXPORTING = threading.Event()
 SERVER_STARTED = 0.0
+QUEUE = [0]  # draw requests in this server now, drawing or waiting for their turn (shown as "queue")
+QUEUE_LOCK = threading.Lock()
+RECENT = 5 * 3600  # Gemini's usage window: "pictures_5h" counts the pictures of the last five hours
 
 
 # ---------------------------------------------------------------- small helpers
@@ -296,6 +322,83 @@ def notify(kind, detail=""):
 
 def limited():
     return float(_read_json(LIMIT_FILE, {}).get("until") or 0) > time.time()
+
+
+def usage():
+    """Today's counts of this account: {"day", "requests", "pictures", "failed", "limit_hits", "pictures_5h"}."""
+    data = _read_json(USAGE_FILE, {})
+    data = data if isinstance(data, dict) else {}
+    day = time.strftime("%Y-%m-%d")
+    counts = {name: int(data.get(name) or 0) if data.get("day") == day else 0
+              for name in ("requests", "pictures", "failed", "limit_hits")}
+    recent = [t for t in data.get("recent") or [] if isinstance(t, (int, float)) and time.time() - t < RECENT]
+    return {"day": day, **counts, "pictures_5h": len(recent), "recent": recent}
+
+
+def count_request(result):
+    """Count one request that went to Gemini (under DRAW_LOCK: one writer at a time)."""
+    data = usage()
+    data["requests"] += 1
+    if result.get("ok"):
+        data["pictures"] += 1
+        data["recent"].append(time.time())
+    else:
+        data["failed"] += 1
+    if result.get("limit"):
+        data["limit_hits"] += 1
+    data.pop("pictures_5h")
+    with contextlib.suppress(OSError):
+        _write_json(USAGE_FILE, data)
+
+
+def profile_accounts(profile=None):
+    """The Google accounts the Chrome profile is signed in to (from its Preferences; lower case), [] when none or
+    unknown. Read only: the profile is never opened for this."""
+    data = _read_json(os.path.join(profile or PROFILE, "Default", "Preferences"), {})
+    found = data.get("account_info") if isinstance(data, dict) else None
+    return [str(a["email"]).lower() for a in found or [] if isinstance(a, dict) and a.get("email")]
+
+
+def account_key(name):
+    """An account as compared across instances: lower case, without its @domain."""
+    return str(name or "").strip().lower().split("@")[0]
+
+
+def twin_instance(accounts):
+    """The other pool instance whose profile is signed in to one of these accounts: (its state, the account), or
+    None. One Google account is never in two instances."""
+    keys = {account_key(a) for a in accounts}
+    for state in pool_states():
+        if state == STATE:
+            continue
+        shared = keys & {account_key(a) for a in profile_accounts(os.path.join(state, "chrome-profile"))}
+        if shared:
+            return state, sorted(shared)[0]
+    return None
+
+
+def awaiting_login():
+    """Why this instance waits for its first sign-in, or None. Only while <state>/awaiting-login exists (a new
+    instance): its server then starts no Chrome and sends no notices. The file goes once the profile is signed in to
+    a Google account that no other instance has and no Chrome holds the profile any more."""
+    if not os.path.exists(AWAIT_FILE):
+        return None
+    login_hint = f"sign in with `grandebanana login --account {ACCOUNT}` in a Terminal window on this machine"
+    accounts = profile_accounts()
+    if not accounts:
+        return f"{ACCOUNT} is not signed in yet: {login_hint}"
+    twin = twin_instance(accounts)
+    if twin:
+        return (f"the profile of {ACCOUNT} is signed in to {twin[1]}, which the instance in {twin[0]} already has; "
+                f"one account, one instance: sign out there or here")
+    if ACCOUNT != "default" and account_key(ACCOUNT) not in {account_key(a) for a in accounts}:
+        return f"the profile of {ACCOUNT} is signed in to {', '.join(accounts)}, not to {ACCOUNT}: {login_hint}"
+    if chrome_holder():
+        return f"{ACCOUNT}: the profile is still open in Chrome; quit that Chrome (Cmd+Q) to finish the sign-in"
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(AWAIT_FILE)
+    log(login=f"first sign-in found ({', '.join(accounts)}); waiting no more")
+    return None
 
 
 def remember(**events):
@@ -969,6 +1072,9 @@ def out_problem(out):
     state, pictures = os.path.realpath(STATE), os.path.realpath(OUT)
     if os.path.commonpath([real, state]) == state and os.path.commonpath([real, pictures]) != pictures:
         return f"inside the state folder a picture can only go under {OUT}, not to {out}"
+    other = _in_another_state(real)
+    if other:
+        return f"inside the state folder of another account a picture can only go under {other}, not to {out}"
     return None
 
 
@@ -985,6 +1091,21 @@ def ref_problem(path):
     state, pictures = os.path.realpath(STATE), os.path.realpath(OUT)
     if os.path.commonpath([real, state]) == state and os.path.commonpath([real, pictures]) != pictures:
         return f"inside the state folder an input picture can only come from {OUT}, not from {path}"
+    other = _in_another_state(real)
+    if other:
+        return f"inside the state folder of another account an input picture can only come from {other}, not from {path}"
+    return None
+
+
+def _in_another_state(real):
+    """The out/ folder of the other pool instance whose state folder holds this real path outside its out/, or None:
+    a request to this account must not reach another account's settings, cookie jar or profile either."""
+    for state in pool_states():
+        if state == os.path.realpath(STATE):
+            continue
+        pictures = os.path.realpath(os.path.join(state, "out"))
+        if os.path.commonpath([real, state]) == state and os.path.commonpath([real, pictures]) != pictures:
+            return pictures
     return None
 
 
@@ -1002,7 +1123,7 @@ def _draw_api(text, out, files, started, page_next=False):
         if not os.path.exists(jar):
             copied, exported = export_cookies(), True
             if not copied["ok"]:
-                result = {"ok": False, "why": copied["why"]}
+                result = {"ok": False, "why": copied["why"], **({"login": True} if copied["kind"] == "login" else {})}
                 notify(copied["kind"], copied["why"])
                 break
         fd, prompt_file = tempfile.mkstemp(prefix="grandebanana-prompt-")
@@ -1019,14 +1140,15 @@ def _draw_api(text, out, files, started, page_next=False):
             copied, exported = export_cookies(), True
             if copied["ok"]:
                 continue  # asked once more with the fresh cookies
-            result = {"ok": False, "why": copied["why"]}
+            result = {"ok": False, "why": copied["why"], **({"login": True} if copied["kind"] == "login" else {})}
             notify(copied["kind"], copied["why"])
         elif result.get("need_cookies") and session_from(result, "draw")["state"] == "error":
             # the library cannot even sign in with cookies fresh from Chrome: the page may still draw
             result = {"ok": False, "broken": True, "why": f"the sign-in failed after a fresh copy from Chrome: {result.get('why')}"}
             notify("error", result["why"])
         elif result.get("need_cookies"):  # fresh cookies from Chrome and still not signed in
-            result = {"ok": False, "why": f"still not signed in after a fresh copy from Chrome: {result.get('why')}"}
+            result = {"ok": False, "login": True,
+                      "why": f"still not signed in after a fresh copy from Chrome: {result.get('why')}"}
             notify("login", result["why"])
         break
     return result, answer
@@ -1050,6 +1172,10 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
             result = {"ok": False, "limit": True, "why": "image limit reached, resting"}
             log(label=label, ok=False, why=result["why"], seconds=0)
             return result
+        waiting = awaiting_login()  # a new instance: no Chrome, no notice until its first sign-in
+        if waiting:
+            log(label=label, ok=False, why=waiting, seconds=0)
+            return {"ok": False, "login": True, "why": waiting}
         files = [os.path.abspath(os.path.expanduser(str(f))) for f in (files or [])]
         problem = next((why for why in map(ref_problem, files) if why), None)  # before anything is said about the file
         if problem:
@@ -1087,7 +1213,8 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
             if via == "chrome" or page.get("ok") or page.get("limit") or page.get("refused"):
                 result = page
             else:
-                result = {"ok": False, "why": f"library: {library_why}; page: {page.get('why')}"}
+                result = {"ok": False, "why": f"library: {library_why}; page: {page.get('why')}",
+                          **({"login": True} if page.get("login") else {})}
         if result.get("limit"):
             _write_json(LIMIT_FILE, {"until": time.time() + LIMIT_REST})
             notify("limit", str(result.get("why") or "")[:120])
@@ -1095,7 +1222,8 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
             result = {"ok": True, "path": out, "full": result.get("full", False), "tries": result.get("tries"),
                       **({"via": "chrome"} if used == "chrome" else {})}
         else:
-            result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "refused", "tries")}
+            result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "refused", "login", "tries")}
+        count_request(result)
         seconds = round(time.time() - started, 1)
         events = {"draw": {"ok": result["ok"], "why": result.get("why", ""), "label": label, "seconds": seconds, "via": used}}
         if result["ok"]:
@@ -1115,6 +1243,10 @@ def keepalive_once():
     if not DRAW_LOCK.acquire(blocking=False):
         return "busy"
     try:
+        waiting = awaiting_login()
+        if waiting:  # a new instance: nothing to keep alive yet, and nobody to tell
+            log(keepalive=f"waiting for the first sign-in: {waiting}")
+            return "waiting for the first sign-in"
         result = _api(["--check", ACCOUNT], 150)
         ok, kind, last = bool(result.get("ok")), "", result
         if ok:
@@ -1231,6 +1363,11 @@ def status_report(probe=True, force=False, server=None):
     seen = float(session.pop("at", 0) or 0)
     session = {**_when(seen), **session, **({"note": note} if note else {})}
 
+    waiting, accounts = awaiting_login(), profile_accounts()
+    export = data.get("export") or {}
+    # The last cookie copy found the profile signed out, and no check has found it signed in since.
+    signed_out = bool(not waiting and export and not export.get("ok") and export.get("kind") == "login"
+                      and session["state"] != "signed-in")
     until = float(_read_json(LIMIT_FILE, {}).get("until") or 0)
     limit = {"resting": until > time.time()}
     if limit["resting"]:
@@ -1242,9 +1379,16 @@ def status_report(probe=True, force=False, server=None):
         problems.append(f"the server is not running ({server.get('why', 'no answer')})")
     if limit["resting"]:
         problems.append(f"image limit reached, resting until {limit['until']}")
-    if not jar.get("signed_in_cookie"):
+    if waiting:
+        problems.append(waiting)
+    elif signed_out:
+        problems.append(f"the profile is signed out ({export.get('why')}); sign in again with `grandebanana login"
+                        f"{'' if ACCOUNT == 'default' else ' --account ' + ACCOUNT}` in a Terminal window on this machine")
+    elif not jar.get("signed_in_cookie"):
         problems.append("no signed-in cookies stored (the next draw copies them from Chrome)")
-    if session["state"] == "guest":
+    if waiting or signed_out:  # said above; the session lines would only repeat it
+        pass
+    elif session["state"] == "guest":
         problems.append(f"session: guest ({session.get('why') or session.get('status')}); the next draw or keep-alive "
                         "copies fresh cookies from Chrome")
     elif session["state"] != "signed-in":
@@ -1260,6 +1404,11 @@ def status_report(probe=True, force=False, server=None):
         warnings.append(f"no Chrome at {CHROME}: cookies cannot be refreshed")
     if NOTIFY_URL and NOTIFY_KEY_FILE and not os.access(NOTIFY_KEY_FILE, os.R_OK):
         warnings.append(f"GRANDEBANANA_NOTIFY_KEY_FILE {NOTIFY_KEY_FILE} cannot be read: notices to GRANDEBANANA_NOTIFY_URL will fail")
+    if accounts and ACCOUNT != "default" and account_key(ACCOUNT) not in {account_key(a) for a in accounts}:
+        warnings.append(f"the profile is signed in to {', '.join(accounts)}, not to {ACCOUNT}")
+    twin = None if waiting or not accounts else twin_instance(accounts)
+    if twin:
+        warnings.append(f"{twin[1]} is signed in to the instance in {twin[0]} as well: one account, one instance")
     keepalive = _event(data, "keepalive")
     if keepalive and not keepalive.get("ok"):
         warnings.append(f"last keep-alive failed: {keepalive.get('state')}")
@@ -1269,6 +1418,11 @@ def status_report(probe=True, force=False, server=None):
         "limited": limit["resting"],
         "account": ACCOUNT,
         **({} if server["up"] else {"why": f"server: {server.get('why', 'no answer')}"}),
+        "queue": QUEUE[0] if server["up"] else 0,
+        "awaiting_login": bool(waiting),
+        "signed_out": signed_out,
+        "usage": {name: value for name, value in usage().items() if name != "recent"},
+        "profile_accounts": accounts,
         "ready": not problems,
         "summary": "ready" if not problems else "not ready: " + "; ".join(problems),
         "warnings": warnings,
@@ -1285,17 +1439,8 @@ def status_report(probe=True, force=False, server=None):
     }
 
 
-def status_command(argv):
-    # --hizli and --yokla: the Turkish names of --fast and --check.
-    parser = argparse.ArgumentParser(prog="grandebanana status",
-                                     description='One JSON report. Exit 0 when the server answered ("ready" says whether it can '
-                                                 "draw now), 2 when it did not.")
-    parser.add_argument("--fast", "--hizli", dest="fast", action="store_true",
-                        help="do not check the session now; show the last known state")
-    parser.add_argument("--check", "--yokla", dest="check", action="store_true",
-                        help="check the session now even when the last check is fresh")
-    args = parser.parse_args(argv)
-    query = "?fast=1" if args.fast else "?check=1" if args.check else ""
+def _status_here(query):
+    """The report of the configured instance's server, or one made here when it does not answer."""
     try:
         report = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/status{query}", timeout=150).read())
     except urllib.error.HTTPError as exc:
@@ -1313,8 +1458,288 @@ def status_command(argv):
                 report = {"ok": True, "ready": False, "summary": f"not ready: the server answered {exc.code}", "server": {"up": True}}
     except Exception as exc:  # noqa: BLE001
         report = status_report(probe=False, server={"up": False, "port": PORT, "why": str(exc)[:120]})
+    return report
+
+
+def status_command(argv):
+    # --hizli, --yokla and --hesap: the Turkish names of --fast, --check and --account.
+    parser = argparse.ArgumentParser(prog="grandebanana status",
+                                     description='One JSON report. Exit 0 when the server answered ("ready" says whether it can '
+                                                 "draw now), 2 when it did not. With a pool: every account, ready when one is.")
+    parser.add_argument("--fast", "--hizli", dest="fast", action="store_true",
+                        help="do not check the session now; show the last known state")
+    parser.add_argument("--check", "--yokla", dest="check", action="store_true",
+                        help="check the session now even when the last check is fresh")
+    parser.add_argument("--account", "--hesap", dest="account", help="one account of the pool only")
+    args = parser.parse_args(argv)
+    query = "?fast=1" if args.fast else "?check=1" if args.check else ""
+    try:
+        pool, chosen = pool_for(args.account)
+    except SystemExit as exc:
+        print(json.dumps({"ok": False, "ready": False, "summary": f"not ready: {str(exc).removeprefix('grandebanana: ')}"},
+                         ensure_ascii=False))
+        return 2
+    if chosen:
+        use_instance(chosen)
+    report = pool_status(pool, query) if pool and not chosen else _status_here(query)
     print(json.dumps(report, ensure_ascii=False, indent=1 if sys.stdout.isatty() else None))
     return 0 if report.get("ok") else 2
+
+
+# ---------------------------------------------------------------- the pool: one server per account
+#
+# Each account has its own server, state folder, Chrome profile and launchd job; the pool file lists their state
+# folders. The command line sends a picture to an idle account and keeps a claim on it in .pool-claims.json (next to
+# the pool file, under .pool.lock) while the request runs, so that two command lines started at once do not both
+# pick the same idle account.
+
+CLAIM_MAX = 1200  # seconds a command line's claim on an account counts at most (its request gives up after 900)
+
+
+def pool_file():
+    return os.path.abspath(os.path.expanduser(os.environ.get("GRANDEBANANA_POOL") or os.path.join(HOME, "pool.json")))
+
+
+def _pool_entries(path):
+    """The state folders a pool file names, as real paths in its order; None when it is not a usable pool file."""
+    data = _read_json(path, None)
+    entries = data.get("instances") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries or not all(isinstance(e, str) and e.strip() for e in entries):
+        return None
+    base = os.path.dirname(path)
+    return [os.path.realpath(os.path.join(base, os.path.expanduser(e.strip()))) for e in entries]
+
+
+def pool_states():
+    """The real paths of the pool's state folders; [] without a usable pool file. Never raises."""
+    try:
+        return _pool_entries(pool_file()) or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def load_pool():
+    """The pool's instances in the file's order, [{"name", "state", "port", "chrome_port"}], or None without a pool
+    file. Each instance's settings come from its own config.json only (not from this environment). SystemExit when
+    the file cannot be used, an instance's settings make no sense, or two instances share an account, a state
+    folder or a port: one Google account is never in two instances."""
+    path = pool_file()
+    if not os.path.exists(path):
+        return None
+    states = _pool_entries(path)
+    if states is None:
+        raise SystemExit(f'grandebanana: {path} must hold {{"instances": ["<state folder>", ...]}}')
+    pool, seen = [], {}
+    for state in states:
+        settings = load_settings({"GRANDEBANANA_STATE": state})
+        item = {"name": settings["GRANDEBANANA_ACCOUNT"], "state": settings["GRANDEBANANA_STATE"],
+                "port": int(settings["GRANDEBANANA_PORT"]), "chrome_port": int(settings["GRANDEBANANA_CHROME_PORT"])}
+        for what, value in (("account", account_key(item["name"])), ("state folder", item["state"]),
+                            ("port", item["port"]), ("port", item["chrome_port"])):
+            if (what, value) in seen:
+                raise SystemExit(f"grandebanana: in {path}, {seen[(what, value)]} and {item['name']} share the {what} "
+                                 f"{value}; one account, one instance")
+            seen[(what, value)] = item["name"]
+        pool.append(item)
+    return pool
+
+
+def pool_for(account=None):
+    """(pool, instance) for a command line. (None, None): it talks to its own server only, as without a pool (no
+    pool file, its state folder is not in the pool, or GRANDEBANANA_STATE is set and no account is named).
+    (pool, None): the dispatcher picks the account. (pool, instance): the named account. SystemExit for an
+    account that is not there."""
+    if not account and os.environ.get("GRANDEBANANA_STATE"):
+        return None, None
+    pool = load_pool()
+    if account:
+        if not pool:
+            if account_key(account) == account_key(ACCOUNT):
+                return None, None
+            raise SystemExit(f"grandebanana: no account {account!r} here, and no pool file ({pool_file()})")
+        found = next((i for i in pool if account_key(i["name"]) == account_key(account)), None)
+        if not found:
+            raise SystemExit(f"grandebanana: no account {account!r} in {pool_file()} "
+                             f"(there: {', '.join(i['name'] for i in pool)})")
+        return pool, found
+    if not pool or not any(i["state"] == STATE for i in pool):
+        return None, None
+    return pool, None
+
+
+def use_instance(item):
+    """Point this process at one instance of the pool (its paths, ports and settings)."""
+    configure(load_settings({"GRANDEBANANA_STATE": item["state"]}))
+
+
+@contextlib.contextmanager
+def _pool_lock():
+    with open(os.path.join(os.path.dirname(pool_file()), ".pool.lock"), "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _claims(add=None, drop=None):
+    """The live claims {account: [[pid, since], ...]} of the command lines drawing now (a gone process or an old
+    claim no longer counts); with add or drop, this process's claim on that account is added or dropped first.
+    Call it under _pool_lock."""
+    path = os.path.join(os.path.dirname(pool_file()), ".pool-claims.json")
+    data = _read_json(path, {})
+    claims = {}
+    for name, entries in (data.items() if isinstance(data, dict) else ()):
+        live = []
+        for entry in entries if isinstance(entries, list) else ():
+            with contextlib.suppress(TypeError, ValueError):
+                pid, since = int(entry[0]), float(entry[1])
+                if time.time() - since < CLAIM_MAX and _alive(pid):
+                    live.append([pid, since])
+        if live:
+            claims[name] = live
+    me = os.getpid()
+    if drop:
+        mine = [e for e in claims.get(drop, []) if e[0] == me]
+        claims[drop] = [e for e in claims.get(drop, []) if e not in mine[:1]]
+        if not claims[drop]:
+            del claims[drop]
+    if add:
+        claims.setdefault(add, []).append([me, time.time()])
+    if add or drop:
+        with contextlib.suppress(OSError):
+            _write_json(path, claims)
+    return claims
+
+
+def _post(port, body):
+    """(answer, exit code) of one draw request to the server on port: 0 drawn, 1 not drawn, 2 no answer."""
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/draw", data=body, headers={"Content-Type": "application/json"})
+    try:
+        result = json.loads(urllib.request.urlopen(request, timeout=900).read())
+    except urllib.error.HTTPError as exc:  # the server refused the request (an empty prompt): its answer says why
+        with exc:
+            try:
+                result = json.loads(exc.read())
+            except ValueError:
+                result = {"ok": False, "why": f"server: {exc}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "why": f"server: {exc}"}, 2
+    return result, 0 if result.get("ok") else 1
+
+
+def _load(item):
+    """What the dispatcher needs of one instance, from its fast status report (no session check):
+    {"out": why it cannot take a picture now, or None; "queue"; "recent"; and "limit" / "login" / "down"}."""
+    try:
+        report = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{item['port']}/status?fast=1", timeout=20).read())
+    except Exception as exc:  # noqa: BLE001
+        return {"out": f"the server does not answer ({str(exc)[:80]})", "down": True}
+    if not isinstance(report, dict) or not report.get("ok"):
+        return {"out": "the server does not answer", "down": True}
+    if report.get("limited"):
+        until = (report.get("limit") or {}).get("until")
+        return {"out": "image limit reached, resting" + (f" until {until}" if until else ""), "limit": True}
+    if report.get("awaiting_login") or report.get("signed_out"):
+        return {"out": str(report.get("summary") or "not signed in").removeprefix("not ready: "), "login": True}
+    queue = report.get("queue")
+    return {"out": None, "queue": int(queue) if isinstance(queue, int) else int(bool(report.get("busy"))),
+            "recent": int((report.get("usage") or {}).get("pictures_5h") or 0)}
+
+
+def dispatch(pool, body):
+    """Draw with an idle account of the pool; (answer naming its "account", exit code). The pick: an account that
+    answers, is not resting after its limit and is signed in; the one with the fewest requests running (its own
+    queue, or the claims of other command lines on it), then the fewest pictures in the last five hours, then the
+    pool's order. When that account hits its limit, turns out signed out or does not answer, the next one gets the
+    request; a refusal or another failure is the answer."""
+    tried, outs, last = set(), {}, None
+    while True:
+        with _pool_lock():
+            left = [i for i in pool if i["name"] not in tried]
+            with ThreadPoolExecutor(max_workers=max(1, len(left))) as workers:
+                loads = list(workers.map(_load, left))
+            claims, choices = _claims(), []
+            for index, (item, load) in enumerate(zip(left, loads)):
+                if load["out"]:
+                    outs[item["name"]] = load
+                    continue
+                running = max(load["queue"], len(claims.get(item["name"], [])))
+                choices.append((running, load["recent"], index, item))
+            if not choices:
+                break
+            item = min(choices, key=lambda choice: choice[:3])[3]
+            _claims(add=item["name"])
+        try:
+            result, code = _post(item["port"], body)
+        finally:
+            with _pool_lock():
+                _claims(drop=item["name"])
+        result = {**result, "account": item["name"]}
+        if code == 0 or not (code == 2 or result.get("limit") or result.get("login")):
+            return result, code
+        tried.add(item["name"])
+        outs[item["name"]] = {"out": str(result.get("why") or "not drawn"), "limit": bool(result.get("limit")),
+                              "login": bool(result.get("login")), "down": code == 2}
+        last = result
+    reasons = "; ".join(f"{name}: {out['out']}" for name, out in outs.items())
+    answer = {"ok": False, "why": f"no account can draw now: {reasons}"}
+    if any(o.get("limit") for o in outs.values()) and all(o.get("limit") or o.get("login") for o in outs.values()):
+        answer["limit"] = True  # the ones still signed in all rest: later, not elsewhere
+    if last:
+        answer["account"] = last["account"]
+    return answer, 2 if outs and all(o.get("down") for o in outs.values()) else 1
+
+
+def _fetch_status(port, query):
+    """The report of the server on port, or None when it does not give one (then the caller asks again with the
+    fallbacks of _status_here)."""
+    try:
+        report = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/status{query}", timeout=150).read())
+        return report if isinstance(report, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def pool_status(pool, query):
+    """One report for the whole pool: "ready" when at least one account can draw now, every account's own report
+    under "accounts"."""
+    own = SETTINGS
+    with ThreadPoolExecutor(max_workers=len(pool)) as workers:
+        reports = list(workers.map(lambda item: _fetch_status(item["port"], query), pool))
+    try:
+        for index, item in enumerate(pool):
+            if reports[index] is None:  # down, or an older server: its own report says which
+                use_instance(item)
+                reports[index] = _status_here(query)
+    finally:
+        configure(own)
+    ready = [r.get("account") for r in reports if r.get("ready")]
+    waiting = [f"{r.get('account')}: {str(r.get('summary') or '').removeprefix('not ready: ')}"
+               for r in reports if not r.get("ready")]
+    summary = f"ready ({', '.join(ready)})" if ready else "not ready"
+    if waiting:
+        summary += ("; not ready: " if ready else ": ") + "; ".join(waiting)
+    return {
+        "ok": any(r.get("ok") for r in reports),
+        "ready": bool(ready),
+        "busy": any(r.get("busy") for r in reports),
+        "limited": all(r.get("limited") for r in reports),
+        "summary": summary,
+        "warnings": [f"{r.get('account')}: {w}" for r in reports for w in r.get("warnings") or []],
+        "pool": pool_file(),
+        "accounts": reports,
+    }
 
 
 # ---------------------------------------------------------------- server and client
@@ -1380,8 +1805,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"ok": False, "why": "bad request"})
         if not prompt:
             return self._send(400, {"ok": False, "why": "empty prompt"})
-        self._send(200, draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
-                             data.get("via") or "auto"))
+        with QUEUE_LOCK:
+            QUEUE[0] += 1
+        try:
+            answer = draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
+                          data.get("via") or "auto")
+        finally:
+            with QUEUE_LOCK:
+                QUEUE[0] -= 1
+        self._send(200, answer)
 
     def log_message(self, *args):
         pass
@@ -1395,11 +1827,29 @@ def close_leftover():
         stop_chrome(holder["pid"], holder["pgid"])
 
 
+def _account_clash():
+    """Why this server must not start, or None: an instance before it in the pool has the same account."""
+    for state in pool_states():
+        if state == STATE:
+            return None
+        try:
+            other = load_settings({"GRANDEBANANA_STATE": state})["GRANDEBANANA_ACCOUNT"]
+        except SystemExit:
+            continue
+        if account_key(other) == account_key(ACCOUNT):
+            return f"the account {ACCOUNT} is already the instance in {state}; one account, one instance"
+    return None
+
+
 def serve():
     global SERVER_STARTED
     os.makedirs(STATE, exist_ok=True)
     lock = open(os.path.join(STATE, ".serve.lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one server
+    clash = _account_clash()
+    if clash:
+        log(server="refused", why=clash)
+        raise SystemExit(f"grandebanana: {clash}")
 
     def keeper():
         while True:
@@ -1434,7 +1884,7 @@ def serve():
 
 
 def client(argv):
-    # Each option also answers to its original Turkish name (ciz --cikti --oran --etiket --referans).
+    # Each option also answers to its original Turkish name (ciz --cikti --oran --etiket --referans --yol --hesap).
     parser = argparse.ArgumentParser(prog="grandebanana draw")
     parser.add_argument("prompt", nargs="?", help="the prompt; read from stdin when left out")
     parser.add_argument("--out", "--cikti", dest="out",
@@ -1447,49 +1897,90 @@ def client(argv):
     parser.add_argument("--via", "--yol", dest="via", choices=VIAS, default="auto",
                         help="auto: the library, and the real page in Chrome when the library cannot draw it (default); "
                              "api: the library only; chrome: the page only")
+    parser.add_argument("--account", "--hesap", dest="account",
+                        help="draw with this account of the pool only (default: an idle one)")
     args = parser.parse_args(argv)
     prompt = args.prompt if args.prompt is not None else sys.stdin.read()
     body = json.dumps({"prompt": prompt, "out": os.path.abspath(args.out) if args.out else None, "aspect": args.ratio,
                        "label": args.label, "files": [os.path.abspath(f) for f in args.ref], "via": args.via}).encode()
-    request = urllib.request.Request(f"http://127.0.0.1:{PORT}/draw", data=body, headers={"Content-Type": "application/json"})
     try:
-        result = json.loads(urllib.request.urlopen(request, timeout=900).read())
-    except urllib.error.HTTPError as exc:  # the server refused the request (an empty prompt): its answer says why
-        with exc:
-            try:
-                result = json.loads(exc.read())
-            except ValueError:
-                result = {"ok": False, "why": f"server: {exc}"}
-    except Exception as exc:  # noqa: BLE001
-        print(json.dumps({"ok": False, "why": f"server: {exc}"}, ensure_ascii=False))
-        return 2
+        pool, chosen = pool_for(args.account)
+    except SystemExit as exc:
+        print(json.dumps({"ok": False, "why": str(exc).removeprefix("grandebanana: ")}, ensure_ascii=False))
+        return 1
+    if chosen:
+        result, code = _post(chosen["port"], body)
+        result = {**result, "account": chosen["name"]}
+    elif pool:
+        result, code = dispatch(pool, body)
+    else:
+        result, code = _post(PORT, body)
     print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get("ok") else 1
+    return code
 
 
-def login():
-    """Open the account's Chrome profile in a window to sign in to gemini.google.com once (or again)."""
+def login(argv=None):
+    """Open the account's Chrome profile in a window to sign in to gemini.google.com once (or again); wait until that
+    Chrome is quit, then say which Google account the profile is signed in to."""
+    parser = argparse.ArgumentParser(prog="grandebanana login")
+    parser.add_argument("--account", "--hesap", dest="account", help="the account of the pool to sign in")
+    parser.add_argument("--no-wait", dest="wait", action="store_false", help="return as soon as Chrome is open")
+    args = parser.parse_args(argv or [])
     if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         print(json.dumps({"ok": False, "why": "not from an SSH shell: a Chrome started there cannot open the login keychain "
                                               "and can wipe the profile's cookies; run it in a Terminal window on the machine"}))
         return 2
+    if args.account:
+        try:
+            _, chosen = pool_for(args.account)
+        except SystemExit as exc:
+            print(json.dumps({"ok": False, "why": str(exc).removeprefix("grandebanana: ")}, ensure_ascii=False))
+            return 2
+        if chosen:
+            use_instance(chosen)
     holder = chrome_holder()
     if holder:
         print(json.dumps({"ok": False, "why": f"a Chrome already has the profile open ({describe_chrome(holder)}); "
                                               "quit it, or try again in a minute if it is a cookie refresh"}))
         return 2
     os.makedirs(PROFILE, exist_ok=True)
-    subprocess.Popen([CHROME, NO_CLONE, f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
-                      "https://gemini.google.com/app"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
-    print("Sign in to Google in the window that opened, check that Gemini answers, then quit that Chrome window.")
-    return 0
+    proc = subprocess.Popen([CHROME, NO_CLONE, f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
+                             "https://gemini.google.com/app"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    who = "" if ACCOUNT == "default" else f" as {ACCOUNT}"
+    print(f"Sign in to Google{who} in the window that opened, check that Gemini answers, then quit that Chrome "
+          "(Cmd+Q; closing the window is not enough).")
+    if not args.wait:
+        return 0
+    try:
+        proc.wait()
+    except KeyboardInterrupt:
+        print("Stopped waiting; that Chrome stays open. Quit it (Cmd+Q) when the sign-in is done.")
+        return 0
+    accounts = profile_accounts()
+    twin = twin_instance(accounts) if accounts else None
+    if not accounts:
+        answer = {"ok": False, "why": "Chrome was quit, but the profile is not signed in to a Google account; run this again"}
+    elif twin:
+        answer = {"ok": False, "why": f"the profile is signed in to {twin[1]}, which the instance in {twin[0]} already has; "
+                                      "one account, one instance: run this again and sign out of it here"}
+    elif ACCOUNT != "default" and account_key(ACCOUNT) not in {account_key(a) for a in accounts}:
+        answer = {"ok": False, "why": f"the profile is signed in to {', '.join(accounts)}, not to {ACCOUNT}; run this "
+                                      f"again, sign out there and sign in as {ACCOUNT}"}
+    else:
+        waiting = awaiting_login()  # a new instance stops waiting here
+        answer = {"ok": not waiting, **({"why": waiting} if waiting else {
+            "next": "the first draw or the next keep-alive copies the cookies; "
+                    f"`grandebanana status{'' if ACCOUNT == 'default' else ' --account ' + ACCOUNT}` shows the session"})}
+    print(json.dumps({**answer, "account": ACCOUNT, "profile_accounts": accounts}, ensure_ascii=False))
+    return 0 if answer["ok"] else 1
 
 
 USAGE = ('usage: grandebanana draw "<prompt>" [--ref picture.jpg] [--out file.jpg] [--ratio 9:16] [--label project]\n'
-         "                         [--via auto|api|chrome]\n"
-         "       grandebanana status [--fast | --check] | grandebanana login | grandebanana serve\n"
-         "       (Turkish aliases: ciz, durum, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla)")
+         "                         [--via auto|api|chrome] [--account name]\n"
+         "       grandebanana status [--fast | --check] [--account name]\n"
+         "       grandebanana login [--account name] [--no-wait] | grandebanana serve\n"
+         "       (Turkish aliases: ciz, durum, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla, --hesap)")
 
 
 def main():
@@ -1499,7 +1990,7 @@ def main():
     if command in ("draw", "ciz"):
         return client(sys.argv[2:])
     if command == "login":
-        return login()
+        return login(sys.argv[2:])
     if command in ("status", "durum"):
         return status_command(sys.argv[2:])
     print(USAGE)

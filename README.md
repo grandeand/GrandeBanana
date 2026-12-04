@@ -4,8 +4,9 @@ A small local image server on top of the Gemini web app. You send it a prompt, i
 Google AI Pro (or Ultra) subscription and gives back the path of the full-size file: 1536x2752 for 9:16,
 about 2752x1536 for 16:9. It uses no API credits; drawing counts against the subscription's own image quota.
 
-One Google account, one Chrome profile, one queue. Several projects (scripts, bots, agents) can share it: they all
-call the same command and the server draws their requests one at a time.
+One Google account, one Chrome profile, one queue per server. Several projects (scripts, bots, agents) can share
+it: they all call the same command and the server draws their requests one at a time. With more than one account,
+each runs its own server and the command sends every picture to an idle one ([Several accounts](#several-accounts)).
 
 > [!WARNING]
 > GrandeBanana is not made by or affiliated with Google. It drives a consumer subscription through an unofficial
@@ -59,9 +60,11 @@ signed-in Google session.
 - `--label`: a short name that shows in the log.
 - `--via`: `auto` (default: the library, and the real Gemini page in Chrome when the library cannot draw the
   request), `api` (the library only) or `chrome` (the page only).
+- `--account`: with a pool of accounts, draw with this one only (default: an idle one; see
+  [Several accounts](#several-accounts)).
 - The prompt can also come on stdin.
 - Turkish aliases work too: `ciz`, `durum`, `--oran`, `--cikti`, `--referans`, `--etiket`, `--yol`, `--hizli`,
-  `--yokla`.
+  `--yokla`, `--hesap`.
 
 The output is one JSON line:
 
@@ -77,6 +80,8 @@ The output is one JSON line:
 - `limit: true`: the account's image quota is used up. The server rests for an hour
   (`GRANDEBANANA_LIMIT_REST_MINUTES`) and answers `limit` until then. Do not retry in a loop.
 - `refused: true`: Gemini declined the prompt. Rephrase it.
+- `login: true`: the account is not signed in (a profile signed out, or a new one not signed in yet).
+- `account`: with a pool, the account that drew it (or the last one asked).
 
 A picture takes about 20-40 seconds. When Gemini answers the library with its error notice or not at all, the
 request is asked again (the error notice up to three times in all; an attempt that hangs is cut off after 75
@@ -141,6 +146,62 @@ network hangs, and at most one sign-in a minute. A script that only asks whether
   version the refresh refuses, no Chrome at the configured path, a notice key file that cannot be read, a failed
   keep-alive.
 - `notices`: the notice hooks that are set, or `log only`.
+- `queue`: requests in the server now, drawing or waiting. `usage`: today's `requests` (sent to Gemini),
+  `pictures`, `failed` and `limit_hits`, and `pictures_5h` (pictures of the last five hours, Gemini's usage
+  window), kept in `state/usage.json`.
+- `awaiting_login`: a new instance whose profile has not been signed in yet (see below). `signed_out`: the last
+  cookie copy found the profile signed out and nothing has found it signed in since. `profile_accounts`: the
+  Google accounts the profile is signed in to, read from its `Preferences` (the profile is not opened for it).
+
+## Several accounts
+
+Each account gets its own server: its own state folder with its own `config.json` (`GRANDEBANANA_ACCOUNT`,
+`GRANDEBANANA_PORT`, `GRANDEBANANA_CHROME_PORT`), Chrome profile, cookie jar, limit rest, notices, counts and
+launchd job. One Google account is never in two of them, and never in another tool at the same time.
+
+A pool file lists the state folders, first the one the command line uses by default (`state`):
+
+```json
+{"instances": ["state", "state-second"]}
+```
+
+It is `pool.json` next to the program (ignored by git), or the file `GRANDEBANANA_POOL` names. Paths are relative
+to the pool file's folder, or absolute. Two instances that share an account (whatever its case or `@domain`), a
+state folder or a port stop the command line with a message, and a server whose account an earlier instance of the
+pool already has does not start.
+
+Adding an account, on the Mac itself:
+
+```sh
+mkdir -m 700 state-second
+cp state/config.json state-second/config.json    # then set its own ACCOUNT, PORT and CHROME_PORT in it
+touch state-second/awaiting-login                # its server waits quietly until the first sign-in
+LABEL=local.grandebanana.second GRANDEBANANA_STATE=$PWD/state-second ./install-launchd.sh
+echo '{"instances": ["state", "state-second"]}' > pool.json
+./grandebanana login --account second            # sign in, check Gemini, quit Chrome (Cmd+Q)
+./grandebanana status
+```
+
+- `draw` without `--account` picks an account that answers, is not resting after its limit and is signed in: the
+  one with the fewest requests running (its queue, or the claims of other command lines that are drawing with it,
+  kept in `.pool-claims.json`), then the fewest pictures in the last five hours, then the pool's order. So
+  requests spread over the accounts and two command lines started at once get two accounts.
+- When the account it picked hits its limit, turns out signed out or does not answer, the next one gets the request.
+  A refusal or another failure is the answer (Gemini's trouble is the same on every account).
+- When no account can draw, the answer says why for each (`no account can draw now: ...`), with `limit: true` when
+  the ones still signed in all rest. Exit 2 when no server answered.
+- `--account NAME` draws with that account only, even one the dispatcher would pass over.
+- The dispatcher works when the command line's own state folder is in the pool and `GRANDEBANANA_STATE` is not set.
+  With `GRANDEBANANA_STATE` set, the command line talks to that server only, as without a pool.
+- `status` reports the pool: `ready` when one account can draw now, `summary` with each account that cannot and why,
+  `warnings` prefixed with the account, and every account's own report under `accounts`. `status --account NAME`
+  is one account's report.
+- `login --account NAME` opens that account's profile in a Chrome window and waits until Chrome is quit; then it
+  says which Google account the profile is signed in to, and refuses one that another instance has or that is not
+  the account's own (`--no-wait` returns at once).
+- A new instance's `awaiting-login` file keeps its server quiet: no Chrome, no notices, every draw answered with
+  `login: true` and passed over by the dispatcher. The file goes by itself once the profile is signed in to its own
+  account (that no other instance has) and Chrome is quit.
 
 ## How it works
 
@@ -208,7 +269,8 @@ The output path is judged after symlinks are followed: it must end in `.jpg` or 
 folder it must lie under `out/`. So a request cannot write over the settings, the cookie jar, the Chrome profile
 or the program itself. An input picture (`--ref`) is judged the same way: a picture extension, both on the name
 given and on the file it leads to, and from inside the state folder only a file under `out/`. So a request cannot
-have the settings, the cookie jar or a file of the Chrome profile uploaded under a picture's name.
+have the settings, the cookie jar or a file of the Chrome profile uploaded under a picture's name. With a pool,
+the state folders of the other accounts are guarded the same way: only their `out/` can be written to or read from.
 
 Requests from a web page are refused, since a page open in a browser on the same machine can reach `127.0.0.1` too:
 403 for a request with an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` that is not
@@ -231,6 +293,7 @@ named on stderr and ignored.
 | Name | Default | |
 |---|---|---|
 | `GRANDEBANANA_STATE` | `./state` | state folder (set by `install-launchd.sh`; environment only) |
+| `GRANDEBANANA_POOL` | `./pool.json` | the pool file of [Several accounts](#several-accounts) (environment only) |
 | `GRANDEBANANA_ACCOUNT` | `default` | a label for the account; names the cookie jar folder |
 | `GRANDEBANANA_PORT` | `18820` | server port |
 | `GRANDEBANANA_CHROME_PORT` | `18821` | headless Chrome debugging port |
@@ -266,8 +329,8 @@ python3 -m unittest discover -s tests
 
 Standard library only: no network beyond 127.0.0.1, no real Chrome, no account. `tests/fake_chrome.py` stands in
 for Chrome (it can pause itself, hang, exit, or ignore being closed), `tests/fake_api.py` for `gemini_web_api.py`
-and `tests/fake_page.py` for `gemini_web_chrome.py`; every cookie value in the tests is made up. The 162 tests
-take about two minutes. What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
+and `tests/fake_page.py` for `gemini_web_chrome.py`; every cookie value in the tests is made up.
+`tests/test_pool.py` adds small fake servers for other accounts. The 194 tests take about two and a half minutes. What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
 `./grandebanana draw "a red apple" --via chrome` (and once with `--ref`).
 
 ## Known issues

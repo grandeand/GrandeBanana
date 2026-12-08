@@ -91,7 +91,9 @@ seconds more. At the very worst a request has 180 seconds with the library and t
 In a bad spell of the library (two requests in a row that it could not draw within half an hour), `auto` requests
 go to the page at once for 20 minutes; the first one after that asks the library again. The spell is kept per caller,
 the first word of the label (`bot-photo` and `bot-redraw` are one caller, `film-...` another): the old
-call can fail on one caller's scenes and still draw another's. An `auto` request that comes
+call can fail on one caller's scenes and still draw another's. A request its caller calls off while the library has
+already spent 45 seconds or more on it (no input pictures, not a quick attempt) counts as a failure too: a working
+library draws in 20-40 seconds, and callers such as a bot give up on it before its page. An `auto` request that comes
 right after a library failure gets one library attempt of 45 seconds before the page. `api` and `chrome` requests
 are not affected (see `SPELL_FAILS` in `grandebanana.py`; 0 switches it off).
 
@@ -351,7 +353,7 @@ python3 -m unittest discover -s tests
 Standard library only: no network beyond 127.0.0.1, no real Chrome, no account. `tests/fake_chrome.py` stands in
 for Chrome (it can pause itself, hang, exit, or ignore being closed), `tests/fake_api.py` for `gemini_web_api.py`
 and `tests/fake_page.py` for `gemini_web_chrome.py`; every cookie value in the tests is made up.
-`tests/test_pool.py` adds small fake servers for other accounts. The 213 tests take about three minutes (`tests/test_cancel.py` and `tests/test_spell.py` cover calling a request off and the bad spells). What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
+`tests/test_pool.py` adds small fake servers for other accounts. The 220 tests take about three minutes (`tests/test_cancel.py` and `tests/test_spell.py` cover calling a request off and the bad spells). What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
 `./grandebanana draw "a red apple" --via chrome` (and once with `--ref`).
 
 ## Known issues

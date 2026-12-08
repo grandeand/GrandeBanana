@@ -87,6 +87,32 @@ class SpellTests(Base):
         self.draw()  # one error notice after the refusals: not two in a row yet
         self.assertEqual(self.spell()["until"], 0.0)
 
+    def test_a_long_library_turn_called_off_counts(self):
+        called_off = {"ok": False, "cancelled": True, "why": gb.CANCELLED_WHY}
+        long = gb.QUICK_SECONDS + 1
+        gb._library_turn(dict(called_off), "bot-photo", seconds=gb.QUICK_SECONDS - 1)  # too soon to say
+        gb._library_turn(dict(called_off), "bot-photo", quick=True, seconds=long)  # a quick attempt
+        gb._library_turn(dict(called_off), "bot-photo", seconds=long, files=True)  # input pictures take longer
+        self.assertEqual(self.spell("bot")["fails"], [])
+        gb._library_turn(dict(called_off), "bot-photo", seconds=long)
+        self.assertEqual(len(self.spell("bot")["fails"]), 1)
+        gb._library_turn(dict(called_off), "bot-redraw", seconds=long)
+        self.assertGreater(self.spell("bot")["until"], time.time())
+
+    def test_a_request_called_off_in_a_long_library_turn_counts_from_draw(self):
+        self.write_jar("signed-in-0")
+        self.plan(draw=[{"ok": True, "sleep": 30}, {"ok": True, "sleep": 30}])
+        flag = {"at": time.time() + 2.5}
+        with mock.patch.object(gb, "QUICK_SECONDS", 2):
+            result = gb.draw("a red fox", out=self.path("out", "fox.jpg"), label="bot-photo",
+                             cancel=lambda: time.time() >= flag["at"])
+            self.assertTrue(result.get("cancelled"), result)
+            self.assertEqual(len(self.spell("bot")["fails"]), 1)
+        flag["at"] = time.time() + 1  # called off before QUICK_SECONDS (45): not counted
+        gb.draw("a red fox", out=self.path("out", "fox2.jpg"), label="film-scene", cancel=lambda: time.time() >= flag["at"])
+        self.assertEqual(self.spell("film")["fails"], [])
+        self.assertNoChrome()
+
     def test_one_callers_spell_leaves_the_others_on_the_library(self):
         self.write_jar("signed-in-0")
         self.plan(draw=[dict(NOTICE), dict(NOTICE)])

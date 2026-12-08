@@ -1291,16 +1291,22 @@ def spell_of(label):
     return spell
 
 
-def _library_turn(result, label="", quick=False):
+def _library_turn(result, label="", quick=False, seconds=0.0, files=False):
     """Remember how the library's turn at a request ended (SPELLS; called under DRAW_LOCK). A picture ends a spell; an
-    error notice, a hang or a broken call counts towards one; anything else (a refusal, a limit, a sign-in problem,
-    a request called off) says nothing about the call itself, and neither does a quick attempt (one of QUICK_SECONDS)
-    that only ran out of its shorter time: a long prompt can need more than that on a library that works."""
+    error notice, a hang or a broken call counts towards one; anything else (a refusal, a limit, a sign-in problem)
+    says nothing about the call itself, and neither does a quick attempt (one of QUICK_SECONDS) that only ran out of
+    its shorter time: a long prompt can need more than that on a library that works. A request called off counts only
+    when its library turn had already run `seconds` >= QUICK_SECONDS without a picture, without input pictures and
+    not as a quick attempt (8 Dec 2026, live: a bot gives up on a library still busy at 100 s; a working library
+    draws in 20-40 s, so such a turn is the library failing, and not counting it kept every request on the library)."""
     now, spell = time.time(), spell_of(label)
     if result.get("ok"):
         spell["fails"], spell["until"] = [], 0.0
         return
-    if result.get("cancelled") or result.get("limit") or result.get("refused") or result.get("login") \
+    if result.get("cancelled"):
+        if quick or files or seconds < QUICK_SECONDS:
+            return
+    elif result.get("limit") or result.get("refused") or result.get("login") \
             or not (result.get("broken") or result.get("transient")):
         return
     if quick and "hang" in (result.get("log") or []):
@@ -1369,8 +1375,9 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto", cancel=N
         elif via != "chrome":
             page_next = via == "auto" and CHROME_DRAW
             quick = page_next and SPELL_FAILS > 0 and bool(spell_of(label)["fails"])
+            asked = time.time()
             result, answer = _draw_api(text, out, files, started, page_next=page_next, cancel=cancel, quick=quick)
-            _library_turn(result, label, quick)
+            _library_turn(result, label, quick, time.time() - asked, bool(files))
         # The page draws what the library could not: Gemini's error notice, a hang, a broken call. Not a refusal in
         # Gemini's own words, a limit or a signed-out profile: the page would only say the same.
         if via == "chrome" or (via == "auto" and CHROME_DRAW and not result.get("ok") and not result.get("limit")
@@ -1387,8 +1394,9 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto", cancel=N
                 # the spell skipped the library, but the page cannot be used now (Chrome itself, a signed-out
                 # profile): the library after all, as before the spell memory
                 used, library_why = "api", ""
+                asked = time.time()
                 result, answer = _draw_api(text, out, files, started, page_next=False, cancel=cancel)
-                _library_turn(result, label)
+                _library_turn(result, label, False, time.time() - asked, bool(files))
             else:
                 result = {"ok": False, "why": f"library: {library_why}; page: {page.get('why')}",
                           **({"login": True} if page.get("login") else {})}

@@ -65,6 +65,14 @@ LIMIT = re.compile(r"günlük sınır|sınırına ulaş|limitine ulaş|limitiniz
                    r"image generation limit|görsel (?:oluşturma|üretme) sınır|yarın tekrar|try again tomorrow|come back tomorrow|"
                    r"quota|limit resets|as soon as your limit|create more images|check your usage in settings|"
                    r"sınırınız sıfırlan|limitiniz sıfırlan|daha fazla (?:görsel|resim) oluştur", re.I)
+# 8 Dec 2026: after a burst of drawings the account answered every request with "I am
+# only a text model" in a new wording each time ("Ben metin tabanlı bir yapay zeka platformuyum", "İsteğinizi
+# gerçekleştirebilecek şekilde programlanmadım", "I'm a text-based AI"); the bots' three tries all went to it and gave up
+# in 15 s while the other account was idle. Its image tool is off for now: rest it like a limit, the pool picks another.
+TEXT_ONLY = re.compile(r"metin tabanlı|yalnızca (?:bir )?(?:dil modeli|metin)|ben yalnızca metin|(?:bir|olarak) dil modeli|"
+                       r"dil modeli (?:olarak|olduğum)|programlanmadım|(?:beceriye|kabiliyete|yeteneğe) sahip değil|"
+                       r"text[- ]based (?:ai|model|assistant)|(?:just|only) a (?:large )?language model|i'?m a language model|"
+                       r"i can only (?:generate|create|produce) text|i'?m (?:only )?able to (?:generate|create) text", re.I)
 
 
 def jar_file(profile):
@@ -220,7 +228,7 @@ def new_client(cookies):
 def answer_kind(text):
     """What an answer without a picture is: "limit", "transient" (Gemini's own error notice, or nothing at all) or
     "refused" (anything else it says instead of drawing)."""
-    if LIMIT.search(text):
+    if LIMIT.search(text) or TEXT_ONLY.search(text):
         return "limit"
     if not text or ERROR_NOTICE.search(text):
         return "transient"

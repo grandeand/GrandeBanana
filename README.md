@@ -88,6 +88,22 @@ request is asked again (the error notice up to three times in all; an attempt th
 seconds, 100 with input pictures, and is not repeated) and then drawn through the real page, which takes about 30
 seconds more. At the very worst a request has 180 seconds with the library and then 170 with the page. Requests that arrive together wait in the queue; a request's time starts when its turn comes.
 
+In a bad spell of the library (two requests in a row that it could not draw within half an hour), `auto` requests
+go to the page at once for 20 minutes; the first one after that asks the library again. The spell is kept per caller,
+the first word of the label (`bot-photo` and `bot-redraw` are one caller, `film-...` another): the old
+call can fail on one caller's scenes and still draw another's. An `auto` request that comes
+right after a library failure gets one library attempt of 45 seconds before the page. `api` and `chrome` requests
+are not affected (see `SPELL_FAILS` in `grandebanana.py`; 0 switches it off).
+
+**Calling a request off** (HTTP only): a `POST /draw` may carry an `"id"` (any short string of the caller's). When
+the caller no longer waits for it, `POST /cancel` (or `/iptal`) with `{"id": "..."}` ends it: still waiting in the
+queue it is answered at once without going to Gemini; already drawing, its library or page step is ended (and the
+page's Chrome closed), so the next request starts. The answer is `{"ok": false, "cancelled": true, "why": "called
+off by the caller"}`. A request with an id whose caller hangs up is called off the same way. Without an id a request
+works as before: it is drawn to the end even when its caller has gone. A caller that sends an id must keep its side
+of the connection open until the answer (no `shutdown(SHUT_WR)` after the request, as `nc -N` does): a connection
+that reads as ended counts as a caller that hung up.
+
 From another machine:
 
 ```sh
@@ -227,7 +243,11 @@ echo '{"instances": ["state", "state-second"]}' > pool.json
 - Every 30 minutes the server checks the session and rotates the cookie. When the session has turned into a guest
   one, it copies fresh cookies from Chrome and checks again; the refresh counts only when that second check is
   signed in.
-- Log: `state/log.jsonl` (prompts are cut to 120 characters; cookie values are never logged).
+- Measured 8 Dec 2026 (one scene, the same account, a few minutes apart): one scene of 1,800 or 9,200
+  characters drew through the library in 25-31 s; the same length with another scene failed twice (210 s) and drew twice (64 and 88 s, two and three attempts), while the page drew it
+  in 29-49 s on both accounts. In such spells the length of the prompt is not what matters.
+- Log: `state/log.jsonl` (prompts are cut to 120 characters; cookie values are never logged). A request called off
+  has `"cancelled": true`; the start of a bad spell is a line with `"spell"`.
 
 ## Chrome
 
@@ -276,8 +296,9 @@ Requests from a web page are refused, since a page open in a browser on the same
 403 for a request with an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` that is not
 `127.0.0.1` or `localhost` (DNS rebinding; a request with no `Host` header at all is not from a browser and is let
 through); 415 for a `POST /draw` that is not `application/json`; 413 above 1 MB.
-A program that calls the HTTP endpoints itself (`POST /draw` with `{"prompt", "out", "aspect", "label", "files", "via"}`,
-`GET /health`, `GET /status`) must send `Content-Type: application/json` and none of the browser headers.
+A program that calls the HTTP endpoints itself (`POST /draw` with `{"prompt", "out", "aspect", "label", "files", "via",
+"id"}`, `POST /cancel` with `{"id"}`, `GET /health`, `GET /status`) must send `Content-Type: application/json` and none
+of the browser headers.
 
 `GET /status` tells any local process more than `/health` does: process ids, the Chrome and output paths, the
 labels of the last draws and which notice hooks are set (never a cookie value or a key). `GET /status?check=1`
@@ -330,7 +351,7 @@ python3 -m unittest discover -s tests
 Standard library only: no network beyond 127.0.0.1, no real Chrome, no account. `tests/fake_chrome.py` stands in
 for Chrome (it can pause itself, hang, exit, or ignore being closed), `tests/fake_api.py` for `gemini_web_api.py`
 and `tests/fake_page.py` for `gemini_web_chrome.py`; every cookie value in the tests is made up.
-`tests/test_pool.py` adds small fake servers for other accounts. The 194 tests take about two and a half minutes. What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
+`tests/test_pool.py` adds small fake servers for other accounts. The 213 tests take about three minutes (`tests/test_cancel.py` and `tests/test_spell.py` cover calling a request off and the bad spells). What `gemini_web_chrome.py` does on the page itself is not covered by them: check it with
 `./grandebanana draw "a red apple" --via chrome` (and once with `--ref`).
 
 ## Known issues

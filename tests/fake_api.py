@@ -9,7 +9,7 @@ FAKE_API_PLAN  a JSON file {"draw": [answer, ...], "check": [...], "probe": [...
                of its kind (the file is rewritten without it); an empty or missing list falls back to the jar rule.
                An answer may carry "sleep" (seconds before answering) and, for a draw, "picture": false.
 FAKE_API_LOG   a file that gets one JSON line per call: {"mode", "profile", "psid"} (psid: the made-up value), and
-               "hang_tries" when a draw was called with --hang-tries.
+               "hang_tries", "tries" and "attempt_seconds" when a draw was called with those options.
 """
 import fcntl
 import json
@@ -70,7 +70,10 @@ def main():
     if note:
         with open(note, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"mode": mode, "profile": profile, "psid": jar(profile).get("__Secure-1PSID"),
-                                     **({"hang_tries": argv[argv.index("--hang-tries") + 1]} if "--hang-tries" in argv else {})}) + "\n")
+                                     **({"hang_tries": argv[argv.index("--hang-tries") + 1]} if "--hang-tries" in argv else {}),
+                                     **({"tries": argv[argv.index("--tries") + 1]} if "--tries" in argv else {}),
+                                     **({"attempt_seconds": argv[argv.index("--attempt-seconds") + 1]}
+                                        if "--attempt-seconds" in argv else {})}) + "\n")
     answer = planned(mode) or by_jar(mode, profile)
     time.sleep(float(answer.pop("sleep", 0) or 0))
     if mode == "draw" and answer.get("ok") and answer.pop("picture", True):

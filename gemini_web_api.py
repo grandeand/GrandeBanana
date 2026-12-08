@@ -46,6 +46,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -402,6 +403,10 @@ async def _probe(cookies):
             pass
 
 
+def _ended(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main():
     if "--probe" in sys.argv:
         profile = sys.argv[sys.argv.index("--probe") + 1]
@@ -436,8 +441,13 @@ def main():
         ATTEMPT_SECONDS = ATTEMPT_SECONDS_FILES = args.attempt_seconds
     with open(args.prompt_file, encoding="utf-8") as handle:
         prompt = handle.read()
+    # 8 Dec 2026: grandebanana.py ends the draw of a request its caller called off with SIGTERM. Raised as an
+    # interrupt, it lets the attempt's own clean-up run (the jar, the client, the temporary folders) before the exit.
+    signal.signal(signal.SIGTERM, _ended)
     try:
         result = asyncio.run(draw(args.profile, prompt, args.out, args.tries, args.budget, args.file, args.hang_tries))
+    except KeyboardInterrupt:
+        result = {"ok": False, "cancelled": True, "why": "called off"}
     except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "broken": True, "why": f"{type(exc).__name__}: {str(exc)[:160]}"}
     print(json.dumps(result, ensure_ascii=False), flush=True)

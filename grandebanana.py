@@ -82,6 +82,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -213,6 +214,7 @@ def configure(settings=None):
     LIMIT_REST = int(SETTINGS["GRANDEBANANA_LIMIT_REST_MINUTES"]) * 60
     KEEPALIVE = int(SETTINGS["GRANDEBANANA_KEEPALIVE_MINUTES"]) * 60
     NOTICE_GAP = int(SETTINGS["GRANDEBANANA_NOTICE_GAP_HOURS"]) * 3600
+    SPELLS.clear()  # another account or state folder: nothing is known about its library yet
 
 
 TRIES = 3  # the library's attempts at one request
@@ -220,6 +222,20 @@ BUDGET = 180  # seconds the library has for them (one attempt is cut off after 7
 CHROME_TRIES = 2  # the real page's attempts at a request the library could not draw
 CHROME_BUDGET = 170  # seconds the page has for them, Chrome's start included
 VIAS = ("auto", "api", "chrome")  # a request's "via": the library first and the page when needed; only one of them
+# 8 Dec 2026: the library's legacy call fails in spells that last hours (7 Dec from about 11:00 to 19:00 UTC it drew
+# almost nothing but very short prompts; Known issues in README.md). An "auto" request in such a spell spent up to
+# three minutes on error notices before its page drawing. Once SPELL_FAILS library turns in a row within SPELL_WINDOW
+# seconds ended in an error notice, a hang or a broken call, "auto" requests skip the library for SPELL_REST seconds
+# and go to the page at once; the first one after that asks the library again. "api" and "chrome" requests are not
+# affected. SPELL_FAILS 0 switches it off. Kept per caller (the first word of the label: "bot-photo" and
+# "bot-redraw" are one caller, "film-..." another): on 8 Dec the old call failed on one caller's
+# scenes while it drew another caller's scenes in 25-31 s, so one caller's spell must not send the others'
+# requests to the page.
+SPELL_FAILS = 2
+SPELL_WINDOW = 1800
+SPELL_REST = 1200
+QUICK_SECONDS = 45  # the one library attempt of an "auto" request after a failure (a good library draws in 20-40 s)
+SPELLS = {}  # caller -> {"fails": [library failure times], "until": when its page-first spell ends}; under DRAW_LOCK
 configure()
 
 DRAW_LOCK = threading.Lock()
@@ -230,6 +246,17 @@ EXPORTING = threading.Event()
 SERVER_STARTED = 0.0
 QUEUE = [0]  # draw requests in this server now, drawing or waiting for their turn (shown as "queue")
 QUEUE_LOCK = threading.Lock()
+# 8 Dec 2026: a caller that no longer waits can call its request off. A /draw may carry an "id"; POST /cancel
+# {"id": ...}, or that caller hanging up, ends it: still waiting for its turn, it is answered at once without going
+# to Gemini; already drawing, its library or page step is ended and the next request starts. Before this, a request
+# its caller had given up on (a bot takes the first of several accounts to draw a photo) kept the account busy for
+# up to three more minutes, and every request behind it waited. A /draw without an id works exactly as before.
+CANCELLED = {}  # request id -> when it was called off; kept CANCEL_KEEP seconds, since a /cancel may beat its /draw
+CANCEL_LOCK = threading.Lock()
+CANCEL_KEEP = 900
+CANCEL_POLL = 0.5  # how often a running step looks whether its request was called off
+CANCEL_GRACE = 10  # seconds a called-off step gets for its own clean-up (SIGTERM) before it is killed
+CANCELLED_WHY = "called off by the caller"
 RECENT = 5 * 3600  # Gemini's usage window: "pictures_5h" counts the pictures of the last five hours
 
 
@@ -999,14 +1026,17 @@ def _own_chrome(use):
 
 # ---------------------------------------------------------------- drawing
 
-def chrome_draw(text, out, files, budget):
+def chrome_draw(text, out, files, budget, cancel=None):
     """Draw one request through the real Gemini page: headless Chrome opens the account's profile for this request,
     gemini_web_chrome.py works the page, and Chrome is ended again. Its answer ({"ok": True, "full": ...} or
     {"ok": False, "why": ..., limit / refused / transient / login / broken}), or {"ok": False, "kind": "chrome",
     "why": ...} when Chrome itself was the trouble. After a picture the jar gets that Chrome's cookies: the page has
-    just used them, so they are the freshest there are."""
+    just used them, so they are the freshest there are. `cancel` (8 Dec 2026): when it turns true the page step is
+    ended ({"ok": False, "cancelled": True}) and Chrome is closed as always."""
     if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         return _fail("chrome", "not from an SSH shell: a Chrome started there cannot open the login keychain")
+    if cancel is not None and cancel():
+        return {"ok": False, "cancelled": True, "why": CANCELLED_WHY}
     holder = chrome_holder()
     if holder and holder["ours"]:
         log(chrome=f"closing a leftover headless Chrome ({describe_chrome(holder)})")
@@ -1021,12 +1051,13 @@ def chrome_draw(text, out, files, budget):
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         try:
-            run = subprocess.run([sys.executable, CHROME_SCRIPT, "--port", str(CHROME_PORT), "--prompt-file", prompt_file,
-                                  "--out", out, "--tries", str(CHROME_TRIES), "--budget", str(int(budget))]
-                                 + [arg for f in files for arg in ("--file", f)],
-                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=budget + 30)
+            run = _run([sys.executable, CHROME_SCRIPT, "--port", str(CHROME_PORT), "--prompt-file", prompt_file,
+                        "--out", out, "--tries", str(CHROME_TRIES), "--budget", str(int(budget))]
+                       + [arg for f in files for arg in ("--file", f)], budget + 30, cancel)
             lines = (run.stdout or "").strip().splitlines()
             answer = json.loads(lines[-1]) if lines else {"ok": False, "broken": True, "why": f"no answer (exit {run.returncode})"}
+        except StepCancelled:
+            answer = {"ok": False, "cancelled": True, "why": CANCELLED_WHY}
         except subprocess.TimeoutExpired:
             answer = {"ok": False, "broken": True, "why": "the page drawing timed out"}
         except ValueError:
@@ -1047,13 +1078,81 @@ def chrome_draw(text, out, files, budget):
         EXPORTING.clear()
 
 
-def _api(args, timeout):
+class StepCancelled(Exception):
+    """The request a library or page step was running for has been called off (see CANCELLED)."""
+
+
+def cancel_request(request_id):
+    """Mark a request id as called off; False when there is no usable id."""
+    request_id = str(request_id or "").strip()[:100]
+    if not request_id:
+        return False
+    now = time.time()
+    with CANCEL_LOCK:
+        for old, at in list(CANCELLED.items()):
+            if now - at > CANCEL_KEEP:
+                CANCELLED.pop(old, None)
+        CANCELLED[request_id] = now
+    return True
+
+
+def is_cancelled(request_id):
+    if not request_id:
+        return False
+    with CANCEL_LOCK:
+        return request_id in CANCELLED
+
+
+def caller_gone(sock):
+    """True when the caller has closed its connection: the socket reads as ended. Never consumes what it sent."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def _run(cmd, timeout, cancel=None, env=None):
+    """subprocess.run(cmd, capture_output=True, text=True, timeout=timeout) that also ends when cancel() turns true:
+    the step then gets SIGTERM (its own clean-up runs), SIGKILL after CANCEL_GRACE seconds, and StepCancelled is
+    raised. Without `cancel` it is exactly subprocess.run."""
+    if cancel is None:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            env=env)
+    deadline = time.time() + timeout
+    while True:
+        try:
+            out, err = proc.communicate(timeout=CANCEL_POLL)
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            pass
+        over, called_off = time.time() >= deadline, cancel()
+        if not (over or called_off):
+            continue
+        if called_off:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=CANCEL_GRACE)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            raise StepCancelled()
+        proc.kill()
+        proc.communicate()
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+
+def _api(args, timeout, cancel=None):
     env = {**os.environ, "GRANDEBANANA_JAR_DIR": JAR_DIR}
     try:
-        run = subprocess.run([API_PYTHON, API_SCRIPT, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                             timeout=timeout, env=env)
+        run = _run([API_PYTHON, API_SCRIPT, *args], timeout, cancel, env)
         lines = (run.stdout or "").strip().splitlines()
         return json.loads(lines[-1]) if lines else {"ok": False, "broken": True, "why": f"no answer (exit {run.returncode})"}
+    except StepCancelled:
+        return {"ok": False, "cancelled": True, "why": CANCELLED_WHY}
     except subprocess.TimeoutExpired:
         return {"ok": False, "broken": True, "why": "timed out"}
     except ValueError:
@@ -1109,16 +1208,20 @@ def _in_another_state(real):
     return None
 
 
-def _draw_api(text, out, files, started, page_next=False):
+def _draw_api(text, out, files, started, page_next=False, cancel=None, quick=False):
     """The request through the library, with fresh cookies from Chrome once when it asks for them.
     (result with the script's flags, the script's last answer). With page_next the first attempt that hangs ends
-    the library's turn: the page draws the request sooner than a second hang would end."""
+    the library's turn: the page draws the request sooner than a second hang would end. `quick` (8 Dec 2026, an
+    "auto" request right after library failures, see SPELLS): one attempt of QUICK_SECONDS, then the page."""
     jar = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
     result, exported, answer = {"ok": False, "why": "not tried"}, False, {}
     for _ in range(2):
         left = started + BUDGET - time.time()
         if left < 20:
             result = {"ok": False, "why": "no time left"}
+            break
+        if cancel is not None and cancel():
+            result = {"ok": False, "cancelled": True, "why": CANCELLED_WHY}
             break
         if not os.path.exists(jar):
             copied, exported = export_cookies(), True
@@ -1130,12 +1233,15 @@ def _draw_api(text, out, files, started, page_next=False):
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         try:
-            result = _api(["--profile", ACCOUNT, "--prompt-file", prompt_file, "--out", out, "--tries", str(TRIES),
+            result = _api(["--profile", ACCOUNT, "--prompt-file", prompt_file, "--out", out, "--tries", str(1 if quick else TRIES),
                            "--budget", str(int(left))] + (["--hang-tries", "1"] if page_next else [])
-                          + [arg for f in files for arg in ("--file", f)], left + 30)
+                          + (["--attempt-seconds", str(QUICK_SECONDS)] if quick and not files else [])
+                          + [arg for f in files for arg in ("--file", f)], left + 30, cancel)
         finally:
             os.remove(prompt_file)
         answer = result
+        if result.get("cancelled"):
+            break
         if result.get("need_cookies") and not exported:
             copied, exported = export_cookies(), True
             if copied["ok"]:
@@ -1154,9 +1260,65 @@ def _draw_api(text, out, files, started, page_next=False):
     return result, answer
 
 
-def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
+@contextlib.contextmanager
+def _turn(cancel=None):
+    """DRAW_LOCK for one request: True once it is this request's turn. With `cancel`, a request called off while it
+    waits leaves the queue at once (False, the lock not taken) instead of waiting for the drawing ahead of it."""
+    if cancel is None:
+        DRAW_LOCK.acquire()
+    else:
+        while not DRAW_LOCK.acquire(timeout=CANCEL_POLL):
+            if cancel():
+                yield False
+                return
+    try:
+        yield True
+    finally:
+        DRAW_LOCK.release()
+
+
+def spell_of(label):
+    """The bad-spell memory of the caller this label belongs to (its first word, see SPELLS), its failures older
+    than SPELL_WINDOW dropped. Callers that have nothing to remember are forgotten once there are many."""
+    now = time.time()
+    if len(SPELLS) > 50:
+        for key, spell in list(SPELLS.items()):
+            if spell["until"] <= now and not any(now - at < SPELL_WINDOW for at in spell["fails"]):
+                del SPELLS[key]
+    key = re.split(r"[-_:\s]", str(label or "").strip().lower(), maxsplit=1)[0]
+    spell = SPELLS.setdefault(key, {"fails": [], "until": 0.0})
+    spell["fails"] = [at for at in spell["fails"] if now - at < SPELL_WINDOW]
+    return spell
+
+
+def _library_turn(result, label="", quick=False):
+    """Remember how the library's turn at a request ended (SPELLS; called under DRAW_LOCK). A picture ends a spell; an
+    error notice, a hang or a broken call counts towards one; anything else (a refusal, a limit, a sign-in problem,
+    a request called off) says nothing about the call itself, and neither does a quick attempt (one of QUICK_SECONDS)
+    that only ran out of its shorter time: a long prompt can need more than that on a library that works."""
+    now, spell = time.time(), spell_of(label)
+    if result.get("ok"):
+        spell["fails"], spell["until"] = [], 0.0
+        return
+    if result.get("cancelled") or result.get("limit") or result.get("refused") or result.get("login") \
+            or not (result.get("broken") or result.get("transient")):
+        return
+    if quick and "hang" in (result.get("log") or []):
+        return
+    spell["fails"] = spell["fails"] + [now]
+    if SPELL_FAILS > 0 and len(spell["fails"]) >= SPELL_FAILS:
+        if now >= spell["until"]:
+            caller = re.split(r"[-_:\s]", str(label or "").strip().lower(), maxsplit=1)[0] or "unlabelled"
+            log(spell=f"the library failed {len(spell['fails'])} {caller} requests in a row: auto {caller} requests "
+                      f"go to the page for {SPELL_REST // 60} minutes")
+        spell["until"] = now + SPELL_REST
+
+
+def draw(prompt, out=None, aspect=None, label="", files=(), via="auto", cancel=None):
     """{"ok": True, "path": ...} or {"ok": False, "why": ...}. One at a time. `via`: "auto" (the library, and the real
-    page in Chrome when the library cannot draw it), "api" (the library only) or "chrome" (the page only)."""
+    page in Chrome when the library cannot draw it), "api" (the library only) or "chrome" (the page only).
+    `cancel` (8 Dec 2026): a function that turns true once the caller has called the request off; the request then
+    ends with {"ok": False, "cancelled": True} without waiting for Gemini (see CANCELLED)."""
     via = str(via or "auto").lower()
     if via not in VIAS:
         return {"ok": False, "why": f"via must be one of {', '.join(VIAS)}, not {via!r}"}
@@ -1166,8 +1328,11 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
         if problem:
             log(label=label, ok=False, why=problem, seconds=0)
             return {"ok": False, "why": problem}
-    with DRAW_LOCK:
+    with _turn(cancel) as turn:
         started = time.time()  # the budget starts when this request's turn comes, not while it waits in the queue
+        if not turn or (cancel is not None and cancel()):  # its caller gave up while it waited: nothing goes to Gemini
+            log(label=label, ok=False, why=f"{CANCELLED_WHY} before its turn", seconds=0, cancelled=True)
+            return {"ok": False, "cancelled": True, "why": f"{CANCELLED_WHY} before its turn"}
         if limited():
             result = {"ok": False, "limit": True, "why": "image limit reached, resting"}
             log(label=label, ok=False, why=result["why"], seconds=0)
@@ -1198,20 +1363,32 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
             out = os.path.join(OUT, f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}.jpg")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         result, answer, used, library_why = {"ok": False, "why": "not tried"}, {}, "api", ""
-        if via != "chrome":
-            result, answer = _draw_api(text, out, files, started, page_next=via == "auto" and CHROME_DRAW)
+        spell = via == "auto" and CHROME_DRAW and SPELL_FAILS > 0 and time.time() < spell_of(label)["until"]
+        if spell:  # the library is in a bad spell: this request goes to the page at once
+            result = {"ok": False, "transient": True, "why": "skipped: the library failed its last requests"}
+        elif via != "chrome":
+            page_next = via == "auto" and CHROME_DRAW
+            quick = page_next and SPELL_FAILS > 0 and bool(spell_of(label)["fails"])
+            result, answer = _draw_api(text, out, files, started, page_next=page_next, cancel=cancel, quick=quick)
+            _library_turn(result, label, quick)
         # The page draws what the library could not: Gemini's error notice, a hang, a broken call. Not a refusal in
         # Gemini's own words, a limit or a signed-out profile: the page would only say the same.
         if via == "chrome" or (via == "auto" and CHROME_DRAW and not result.get("ok") and not result.get("limit")
-                               and (result.get("broken") or result.get("transient"))):
+                               and not result.get("cancelled") and (result.get("broken") or result.get("transient"))):
             used, library_why = "chrome", "" if via == "chrome" else str(result.get("why") or "")
-            page = chrome_draw(text, out, files, CHROME_BUDGET)
+            page = chrome_draw(text, out, files, CHROME_BUDGET, cancel)
             if page.get("kind") == "chrome":
                 notify("chrome", page["why"])
             elif page.get("login"):
                 notify("login", page["why"])
-            if via == "chrome" or page.get("ok") or page.get("limit") or page.get("refused"):
+            if via == "chrome" or page.get("ok") or page.get("limit") or page.get("refused") or page.get("cancelled"):
                 result = page
+            elif spell and (page.get("kind") == "chrome" or page.get("login")) and not (cancel is not None and cancel()):
+                # the spell skipped the library, but the page cannot be used now (Chrome itself, a signed-out
+                # profile): the library after all, as before the spell memory
+                used, library_why = "api", ""
+                result, answer = _draw_api(text, out, files, started, page_next=False, cancel=cancel)
+                _library_turn(result, label)
             else:
                 result = {"ok": False, "why": f"library: {library_why}; page: {page.get('why')}",
                           **({"login": True} if page.get("login") else {})}
@@ -1222,7 +1399,7 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
             result = {"ok": True, "path": out, "full": result.get("full", False), "tries": result.get("tries"),
                       **({"via": "chrome"} if used == "chrome" else {})}
         else:
-            result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "refused", "login", "tries")}
+            result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "refused", "login", "tries", "cancelled")}
         count_request(result)
         seconds = round(time.time() - started, 1)
         events = {"draw": {"ok": result["ok"], "why": result.get("why", ""), "label": label, "seconds": seconds, "via": used}}
@@ -1232,7 +1409,7 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto"):
             events["session"] = session_from(answer, "draw")
         remember(**events)
         log(label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds, via=used,
-            **({"library": library_why[:160]} if library_why else {}),
+            **({"library": library_why[:160]} if library_why else {}), **({"cancelled": True} if result.get("cancelled") else {}),
             path=result.get("path", ""), full=result.get("full"), refs=len(files), prompt=prompt[:120])
         return result
 
@@ -1789,7 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
         refused = self._foreign()
         if refused:
             return self._send(403, {"ok": False, "why": refused})
-        if self.path not in ("/draw", "/ciz"):  # /ciz: the original Turkish name
+        if self.path not in ("/draw", "/ciz", "/cancel", "/iptal"):  # /ciz, /iptal: the Turkish names
             return self._send(404, {"ok": False})
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             return self._send(415, {"ok": False, "why": "send the request as application/json"})  # a page's form cannot
@@ -1803,17 +1980,32 @@ class Handler(BaseHTTPRequestHandler):
             prompt = str(data.get("prompt") or "").strip()
         except (ValueError, TypeError, AttributeError):
             return self._send(400, {"ok": False, "why": "bad request"})
+        request_id = str(data.get("id") or "").strip()[:100] if isinstance(data, dict) else ""
+        if self.path in ("/cancel", "/iptal"):  # 8 Dec 2026: the caller of the /draw with this id no longer waits
+            if not cancel_request(request_id):
+                return self._send(400, {"ok": False, "why": "no id"})
+            return self._send(200, {"ok": True, "cancelled": request_id})
         if not prompt:
             return self._send(400, {"ok": False, "why": "empty prompt"})
+        cancel = None
+        if request_id:  # only a request with an id can be called off, by /cancel or by its caller hanging up
+            connection = self.connection
+            cancel = lambda: is_cancelled(request_id) or caller_gone(connection)  # noqa: E731
         with QUEUE_LOCK:
             QUEUE[0] += 1
         try:
             answer = draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
-                          data.get("via") or "auto")
+                          data.get("via") or "auto", cancel)
         finally:
             with QUEUE_LOCK:
                 QUEUE[0] -= 1
-        self._send(200, answer)
+            if request_id:
+                with CANCEL_LOCK:
+                    CANCELLED.pop(request_id, None)
+        try:
+            self._send(200, answer)
+        except (BrokenPipeError, ConnectionResetError):  # the caller left before the answer: nothing to tell it
+            pass
 
     def log_message(self, *args):
         pass

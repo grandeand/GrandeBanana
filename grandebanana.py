@@ -1437,8 +1437,8 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto", cancel=N
 
 
 ASK_TRIES = 3  # the library's attempts at one question
-ASK_BUDGET = 330  # seconds for them (one attempt is cut off after 150: a thinking model answers slower than a drawing)
-ASK_BUDGET_FILES = 660  # with files (one attempt is cut off after 300: a video is uploaded and watched first)
+ASK_BUDGET = 660  # seconds for them (one attempt is cut off after 300: Karbon under load stays silent for minutes)
+ASK_BUDGET_FILES = 840  # with files (one attempt is cut off after 300 too); the command line waits 900
 
 
 def ask(prompt, model="", label="", cancel=None, files=()):

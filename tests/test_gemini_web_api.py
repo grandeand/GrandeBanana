@@ -662,6 +662,19 @@ class AskTests(Case):
         self.assert_has(result, ok=False, bad_model=True, tries=1)
         self.assertIn("takes no files", result["why"])
 
+    def test_without_files_a_text_only_notice_is_asked_again(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("İsteğinizi gerçekleştirebilecek şekilde programlanmadım. Ben yalnızca metin oluşturuyorum.", []), ("4", [])]
+        self.assert_has(self.ask(), ok=True, text="4", tries=2, log=["text only", "ok"])
+
+    def test_the_library_waits_out_a_silent_stream_for_the_whole_attempt(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("4", [])]
+        self.ask(budget=600)
+        client = self.client()
+        self.assertEqual(client.init_kwargs["timeout"], api.ASK_SECONDS)
+        self.assertEqual(client.watchdog_timeout, api.ASK_SECONDS)
+
     def test_without_files_no_files_are_sent(self):
         self.write_jar(SIGNED_IN, rotated=time.time())
         self.lib.answers = [("4", [])]

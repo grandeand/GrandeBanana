@@ -236,13 +236,14 @@ def answer_kind(text):
     return "refused"
 
 
-async def sign_in(client, rotated, left):
-    """Sign the client in and rotate __Secure-1PSIDTS when it is due. (failure with "note", or None; rotated)."""
+async def sign_in(client, rotated, left, patience=60):
+    """Sign the client in and rotate __Secure-1PSIDTS when it is due. (failure with "note", or None; rotated).
+    `patience`: the library's own request timeout, which also sets how long its stream may stay silent."""
     from gemini_webapi.exceptions import AuthError
     from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
 
     try:
-        await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), min(90, max(left - 5, 10)))
+        await asyncio.wait_for(client.init(timeout=patience, auto_close=False, auto_refresh=False, verbose=False), min(90, max(left - 5, 10)))
     except asyncio.TimeoutError:  # slow is not signed out: no fresh cookies (that would open the profile's Chrome)
         return {"ok": False, "broken": True, "status": "INIT_ERROR", "why": "init: no answer in time", "note": "init hang"}, rotated
     except AuthError as exc:
@@ -365,13 +366,17 @@ async def draw(profile, prompt, out, tries, budget, files=(), hang_tries=None):
 # from the app (list_models: gemini-otomatik, gemini-4-hydrogen, gemini-neon, gemini-karbon on 12 Dec 2026, with
 # their Turkish display names as aliases); MODEL_ALIASES adds the English spellings people use ("carbon").
 
-ASK_SECONDS = 150  # one attempt's answer; a thinking model takes longer than a drawing
+ASK_SECONDS = 300  # one attempt's answer: on 12 Dec 2026 Karbon kept a "2+2" silent for 225 s before it answered
 ASK_SECONDS_FILES = 300  # with files: a video is uploaded and watched first (a 6 s clip took 8-13 s on 12 Dec 2026)
 MODEL_ALIASES = {"carbon": "karbon", "gemini-carbon": "karbon", "gemini-4-carbon": "karbon", "4-carbon": "karbon",
                  "4 carbon": "karbon", "gemini-4-karbon": "karbon", "4-karbon": "karbon", "4 karbon": "karbon",
                  "gemini-4-neon": "neon", "4-neon": "neon", "4 neon": "neon", "hydrogen": "gemini-4-hydrogen",
                  "auto": "otomatik", "default": ""}
 SHORT_NOTICE = 300  # an answer longer than this is an answer, whatever words it uses (a limit notice is short)
+# 12 Dec 2026: Karbon under load answered nothing for 35-225 s before its first word. The library's watchdog took
+# that silence for a dead stream after min(timeout, watchdog_timeout) + 5 s (65 s with the drawings' timeout of 60),
+# dropped it and polled the chat history, which a temporary chat does not have, so every slow answer was lost. A
+# question gives the library its whole attempt as its timeout and watchdog: silence is waited out on the stream.
 
 
 def model_name(name):
@@ -389,17 +394,18 @@ async def ask_attempt(profile, prompt, model, left, files=()):
     cookies, rotated = load_jar(profile)
     client = new_client(cookies)
     signed_in = False
+    limit = min(ASK_SECONDS_FILES if files else ASK_SECONDS, max(left - 10, 10))
     try:
-        failure, rotated = await sign_in(client, rotated, left)
+        failure, rotated = await sign_in(client, rotated, left, patience=limit)
         if failure:
             return failure
         signed_in = True
+        client.watchdog_timeout = limit
         kwargs = {"temporary": True}
         if model:
             kwargs["model"] = model
         if files:
             kwargs["files"] = list(files)
-        limit = min(ASK_SECONDS_FILES if files else ASK_SECONDS, max(left - 10, 10))
         try:
             response = await asyncio.wait_for(client.generate_content(prompt, **kwargs), limit)
         except ValueError as exc:  # the library's "Unknown model name: ..., Available registered models: ..."
@@ -421,6 +427,8 @@ async def ask_attempt(profile, prompt, model, left, files=()):
         if files and short and TEXT_ONLY.search(text):
             return {"ok": False, "bad_model": True, "why": f"this model takes no files here (karbon or gemini-4-hydrogen do): {text[:120]}",
                     "note": "text only"}
+        if short and TEXT_ONLY.search(text):  # without files: Karbon under load (12 Dec 2026), asked again
+            return {"ok": False, "transient": True, "why": text[:160], "note": "text only"}
         used = ""
         with contextlib.suppress(Exception):
             used = client._resolve_model_by_name(model).model_name if model else ""

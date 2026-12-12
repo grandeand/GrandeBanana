@@ -116,6 +116,22 @@ scp server:<path> .
 
 `draw` exits 0 when the picture was drawn, 1 when it was not (the JSON says why), 2 when the server did not answer.
 
+### Questions in text
+
+```sh
+grandebanana ask "<question>" [--model karbon] [--account name] [--label project] [--plain]
+```
+
+The question goes to one model of the account in a fresh temporary chat and the answer comes back as text:
+`{"ok": true, "text": "...", "model": "gemini-karbon", "account": "..."}` (`--plain` prints only the text).
+`--model` takes the account's own names, aliases or ids (`karbon`, `neon`, `gemini-4-hydrogen`, `otomatik`) and the
+English spellings `carbon`, `hydrogen`, `auto`; the default is `karbon`, `default` leaves the pick to the account.
+Accounts do not all offer the same models: one that lacks the model answers `"bad_model": true` and the command
+line passes the question to the next account. Questions wait in the same queue as the drawings, go through the
+library only (no page fallback), and the image limit's rest does not keep an account out. `POST /ask` (`/sor`) with
+`{"prompt", "model", "label", "id"}` is the HTTP form. Exit codes as for `draw`. Each question is its own chat: no
+memory of earlier questions.
+
 ## Status
 
 ```sh

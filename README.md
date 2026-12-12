@@ -367,6 +367,7 @@ named on stderr and ignored.
 | `GRANDEBANANA_KEEPALIVE_MINUTES` | `30` | minutes between session checks |
 | `GRANDEBANANA_LIMIT_REST_MINUTES` | `60` | minutes of rest after the image limit is hit |
 | `GRANDEBANANA_NOTICE_GAP_HOURS` | `6` | one notice per kind at most this often |
+| `GRANDEBANANA_ASKS_AT_ONCE` | `1` | questions (`/ask`) the account runs at the same time, each in its own chat; drawings still go one at a time |
 | `GRANDEBANANA_NOTIFY_URL` | | optional: gets a JSON POST `{"title", "body", "tag", "urgent"}` for each notice |
 | `GRANDEBANANA_NOTIFY_KEY_FILE` | | optional: a file whose content is sent with each notice |
 | `GRANDEBANANA_NOTIFY_KEY_HEADER` | `Authorization` | the header for that key (`Authorization` sends `Bearer <key>`) |

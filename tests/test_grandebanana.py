@@ -770,6 +770,49 @@ class AskTests(Base):
             thread.join(10)
         self.assertEqual(order, [0, 1, 2, 3, 4])
 
+    def test_questions_share_the_turn_up_to_asks_at_once(self):
+        self.addCleanup(setattr, gb, "ASKS_AT_ONCE", gb.ASKS_AT_ONCE)
+        gb.ASKS_AT_ONCE = 2
+        inside, leave, drew = [], threading.Event(), []
+
+        def question(n):
+            with gb._ask_turn(lambda: False) as turn:
+                self.assertTrue(turn)
+                inside.append(n)
+                leave.wait(10)
+
+        def drawing():
+            with gb._turn(lambda: False) as turn:
+                drew.append((turn, list(inside), gb.ASKING[0]))
+
+        threads = [threading.Thread(target=question, args=(n,)) for n in range(3)] + [threading.Thread(target=drawing)]
+        for thread in threads[:2]:
+            thread.start()
+        self.assertTrue(wait_until(lambda: len(inside) == 2))  # two questions at once
+        threads[2].start()
+        self.assertTrue(wait_until(lambda: len(gb.LINE) == 1))  # the third waits: no room
+        threads[3].start()
+        self.assertTrue(wait_until(lambda: len(gb.LINE) == 2))
+        self.assertEqual(drew, [])  # the drawing waits for the questions
+        leave.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual((sorted(inside), drew, gb.ASKING[0], gb.LINE), ([0, 1, 2], [(True, [0, 1, 2], 0)], 0, []))
+        self.assertFalse(gb.DRAW_LOCK.locked())
+
+    def test_one_question_at_a_time_by_default(self):
+        self.assertEqual(gb.ASKS_AT_ONCE, 1)
+        with gb._ask_turn() as turn:
+            self.assertTrue(turn and gb.DRAW_LOCK.locked())
+            gone = threading.Event()
+            answers = []
+            thread = threading.Thread(target=lambda: answers.append(gb._ask_turn(gone.is_set).__enter__()))
+            thread.start()
+            self.assertTrue(wait_until(lambda: len(gb.LINE) == 1))  # the second question waits
+            gone.set()
+            thread.join(5)
+        self.assertEqual((answers, gb.LINE, gb.DRAW_LOCK.locked()), ([False], [], False))
+
     def test_a_request_called_off_while_it_waits_leaves_the_line(self):
         gone = threading.Event()
         answers = []

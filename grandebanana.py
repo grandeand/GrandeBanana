@@ -118,6 +118,7 @@ DEFAULTS = {
     "GRANDEBANANA_KEEPALIVE_MINUTES": 30,
     "GRANDEBANANA_LIMIT_REST_MINUTES": 60,
     "GRANDEBANANA_NOTICE_GAP_HOURS": 6,
+    "GRANDEBANANA_ASKS_AT_ONCE": 1,
     "GRANDEBANANA_NOTIFY_URL": "",
     "GRANDEBANANA_NOTIFY_KEY_FILE": "",
     "GRANDEBANANA_NOTIFY_KEY_HEADER": "Authorization",
@@ -126,7 +127,8 @@ DEFAULTS = {
     "GRANDEBANANA_API_PYTHON": "",
     "GRANDEBANANA_CHROME_SCRIPT": "",
 }
-LOWEST = {"GRANDEBANANA_PORT": 1, "GRANDEBANANA_CHROME_PORT": 1, "GRANDEBANANA_KEEPALIVE_MINUTES": 1}
+LOWEST = {"GRANDEBANANA_PORT": 1, "GRANDEBANANA_CHROME_PORT": 1, "GRANDEBANANA_KEEPALIVE_MINUTES": 1,
+          "GRANDEBANANA_ASKS_AT_ONCE": 1}
 ENV_ONLY = ("GRANDEBANANA_API_SCRIPT", "GRANDEBANANA_API_PYTHON", "GRANDEBANANA_CHROME_SCRIPT")  # never from config.json
 
 
@@ -186,6 +188,7 @@ def configure(settings=None):
     global SETTINGS, STATE, ACCOUNT, PROFILE, JAR_DIR, OUT, LOG, NOTICES, LIMIT_FILE, STATUS_FILE, API_SCRIPT, API_PYTHON
     global PORT, CHROME_PORT, CHROME, NOTIFY_URL, NOTIFY_KEY_FILE, NOTIFY_KEY_HEADER, NOTIFY_COMMAND
     global LIMIT_REST, KEEPALIVE, NOTICE_GAP, ALLOW_VERSION_CHANGE, CHROME_DRAW, CHROME_SCRIPT, AWAIT_FILE, USAGE_FILE
+    global ASKS_AT_ONCE
     SETTINGS = load_settings() if settings is None else {"GRANDEBANANA_STATE": os.path.join(HOME, "state"), **DEFAULTS, **settings}
     STATE = os.path.realpath(os.path.expanduser(SETTINGS["GRANDEBANANA_STATE"]))
     ACCOUNT = SETTINGS["GRANDEBANANA_ACCOUNT"]
@@ -215,6 +218,7 @@ def configure(settings=None):
     LIMIT_REST = int(SETTINGS["GRANDEBANANA_LIMIT_REST_MINUTES"]) * 60
     KEEPALIVE = int(SETTINGS["GRANDEBANANA_KEEPALIVE_MINUTES"]) * 60
     NOTICE_GAP = int(SETTINGS["GRANDEBANANA_NOTICE_GAP_HOURS"]) * 3600
+    ASKS_AT_ONCE = int(SETTINGS["GRANDEBANANA_ASKS_AT_ONCE"])
     SPELLS.clear()  # another account or state folder: nothing is known about its library yet
 
 
@@ -251,6 +255,12 @@ EXPORTING = threading.Event()
 SERVER_STARTED = 0.0
 QUEUE = [0]  # draw requests in this server now, drawing or waiting for their turn (shown as "queue")
 QUEUE_LOCK = threading.Lock()
+# 12 Dec 2026: questions may share the account's turn. Up to ASKS_AT_ONCE of them run at the same time, each in its own
+# fresh chat; together they hold DRAW_LOCK and the last one out lets it go. Drawings, the keep-alive and cookie copies
+# still take the account alone, and a request waiting at the head of the line stops later questions from joining.
+# A test on one Ultra account (3 short questions at once, then 2 of 100-170 KB): all answered, no warning, the session
+# stayed signed in. 1 (the default) keeps one Gemini request of the account at a time.
+ASKING = [0]  # questions running now under the shared DRAW_LOCK (changed under LINE_COND)
 # 8 Dec 2026: a caller that no longer waits can call its request off. A /draw may carry an "id"; POST /cancel
 # {"id": ...}, or that caller hanging up, ends it: still waiting for its turn, it is answered at once without going
 # to Gemini; already drawing, its library or page step is ended and the next request starts. Before this, a request
@@ -1318,6 +1328,48 @@ def _turn(cancel=None):
             LINE_COND.notify_all()
 
 
+@contextlib.contextmanager
+def _ask_turn(cancel=None):
+    """_turn for a question: with ASKS_AT_ONCE > 1 it joins the questions already running while there is room and it
+    is at the head of the line, or takes DRAW_LOCK for them when none runs."""
+    if ASKS_AT_ONCE <= 1:
+        with _turn(cancel) as turn:
+            yield turn
+        return
+    me, turn = object(), False
+    with LINE_COND:
+        LINE.append(me)
+    try:
+        while True:
+            with LINE_COND:
+                if LINE[0] is me and (0 < ASKING[0] < ASKS_AT_ONCE or (not ASKING[0] and DRAW_LOCK.acquire(blocking=False))):
+                    LINE.pop(0)
+                    ASKING[0] += 1
+                    turn = True
+                    LINE_COND.notify_all()  # the next one in line may join as well
+                    break
+                LINE_COND.wait(CANCEL_POLL)
+            if cancel is not None and cancel():
+                break
+    finally:
+        if not turn:
+            with LINE_COND:
+                if me in LINE:
+                    LINE.remove(me)
+                LINE_COND.notify_all()
+    if not turn:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        with LINE_COND:
+            ASKING[0] -= 1
+            if not ASKING[0]:
+                DRAW_LOCK.release()
+            LINE_COND.notify_all()
+
+
 def spell_of(label):
     """The bad-spell memory of the caller this label belongs to (its first word, see SPELLS), its failures older
     than SPELL_WINDOW dropped. Callers that have nothing to remember are forgotten once there are many."""
@@ -1471,8 +1523,9 @@ ASK_BUDGET_FILES = 840  # with files (one attempt is cut off after 300 too); the
 def ask(prompt, model="", label="", cancel=None, files=(), stop_at_json=False, think=""):
     """A question to a model of this account, answered in text (12 Dec 2026): {"ok": True, "text", "model"} or
     {"ok": False, "why", ...}. In the same queue as the drawings (one Gemini request of the account at a time), through
-    the library only, in a fresh temporary chat. The image limit does not stop a question: it is the picture quota."""
-    with _turn(cancel) as turn:
+    the library only, in a fresh temporary chat. The image limit does not stop a question: it is the picture quota.
+    Up to ASKS_AT_ONCE questions share the turn (_ask_turn)."""
+    with _ask_turn(cancel) as turn:
         started = time.time()
         if not turn or (cancel is not None and cancel()):
             log(kind="ask", label=label, ok=False, why=f"{CANCELLED_WHY} before its turn", seconds=0, cancelled=True)
@@ -1717,6 +1770,7 @@ def status_report(probe=True, force=False, server=None):
         "account": ACCOUNT,
         **({} if server["up"] else {"why": f"server: {server.get('why', 'no answer')}"}),
         "queue": QUEUE[0] if server["up"] else 0,
+        "asks_at_once": ASKS_AT_ONCE,
         "awaiting_login": bool(waiting),
         "signed_out": signed_out,
         "usage": {name: value for name, value in usage().items() if name != "recent"},
@@ -2000,7 +2054,8 @@ def _load(item, pictures=True, model=""):
     return {"out": None, "queue": int(queue) if isinstance(queue, int) else int(bool(report.get("busy"))),
             "recent": int((report.get("usage") or {}).get("pictures_5h") or 0),
             "left": left if isinstance(left, (int, float)) else None,
-            "lacks": not has_model(credits.get("models"), model)}
+            "lacks": not has_model(credits.get("models"), model),
+            "room": max(1, int(report.get("asks_at_once") or 1)) if not pictures else 1}  # questions it runs at once
 
 
 def dispatch(pool, body, path="/draw"):
@@ -2032,13 +2087,14 @@ def dispatch(pool, body, path="/draw"):
             if place < len(left):  # further back in the line there is nothing to look at yet
                 with ThreadPoolExecutor(max_workers=len(left)) as workers:
                     loads = list(workers.map(lambda i: _load(i, not asking, model), left))
-                claims, choices = _claims(), []
+                claims, choices, rooms = _claims(), [], {}
                 for index, (each, load) in enumerate(zip(left, loads)):
                     if load["out"]:
                         outs[each["name"]] = load
                         continue
                     outs.pop(each["name"], None)
                     running = max(load["queue"], len(claims.get(each["name"], [])))
+                    rooms[index] = load.get("room", 1)
                     credits = load["left"]
                     choices.append(((load["lacks"], credits is not None and credits < cost, running,
                                      -(UNKNOWN_CREDITS if credits is None else credits), load["recent"], index), each))
@@ -2048,7 +2104,7 @@ def dispatch(pool, body, path="/draw"):
                 best = min(choices, key=lambda choice: choice[0])
                 # free accounts that suit the request: with its model and enough credits, unless no account that
                 # answered has them (then the library and Gemini say the last word)
-                free = [c for c in choices if c[0][2] == 0 and c[0][:2] == best[0][:2]]
+                free = [c for c in choices if c[0][2] < rooms.get(c[0][5], 1) and c[0][:2] == best[0][:2]]
                 if place < len(free):
                     item = min(free, key=lambda choice: choice[0])[1]
                 elif time.time() - came > LINE_MAX:

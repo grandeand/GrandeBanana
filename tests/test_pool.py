@@ -270,13 +270,15 @@ class DispatchTests(PoolBase):
             second.start()
             self.assertTrue(wait_until(lambda: len(gb._read_json(path, [])) == 2))
             time.sleep(0.5)
+            self.b.delay = 3  # b stays taken while the first request runs on it
             self.b.status.update(busy=False, queue=0)  # one free account: the request that came first gets it
-            self.assertTrue(wait_until(lambda: len(got) == 1))
-            self.assertEqual(got, [("first", "b")])
+            claims = os.path.join(self.tmp, ".pool-claims.json")
+            self.assertTrue(wait_until(lambda: "b" in gb._read_json(claims, {})))
+            self.assertEqual(self.b.draws[0]["prompt"], "first")
             self.a.status.update(busy=False, queue=0)
             first.join(10)
             second.join(10)
-        self.assertEqual(got, [("first", "b"), ("second", "a")])
+        self.assertEqual(sorted(got), [("first", "b"), ("second", "a")])
 
     def test_the_account_with_the_most_credits_left_first(self):
         self.a.status["credits"] = {"tier": "PRO", "left": 2300}

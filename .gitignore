@@ -5,6 +5,7 @@ durum-*/
 pool.json
 .pool.lock
 .pool-claims.json
+.pool-line.json
 .venv/
 __pycache__/
 *.pyc

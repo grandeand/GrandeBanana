@@ -2393,8 +2393,8 @@ def ask_client(argv):
                         help="a picture, video, sound or PDF to go with the question (a path on the server machine; "
                              "repeatable); karbon and gemini-4-hydrogen watch and hear videos, neon takes no files")
     parser.add_argument("--think", "--dusunme", dest="think", default="",
-                        help="thinking level, as the Gemini page's: low (fastest, fewest credits), medium or high "
-                             "(also düşük, orta, yüksek); default: the library's own")
+                        help="thinking level, as the Gemini page's: low, medium or high (also düşük, orta, yüksek); "
+                             "default: the library's own, which is close to low")
     parser.add_argument("--plain", "--duz", dest="plain", action="store_true",
                         help="print only the answer's text (the reason on stderr when there is none)")
     args = parser.parse_args(argv)

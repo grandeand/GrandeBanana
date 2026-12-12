@@ -136,7 +136,9 @@ memory of earlier questions.
 level. The page sets two fields of its generate request for it and the library sets neither as the page does, so the
 level is put into the library's request before it goes out; without `--think` the request goes as the library makes
 it. Karbon on a small sum (12 Dec 2026): `low` 4-5 s and 16 credits, `medium` 5-12 s and 38, `high` 9-10 s and 47,
-the only one that also thinks out loud. A JSON-only caller that wants speed asks with `--think low`.
+the only one that also thinks out loud. The library's own request (no `--think`) already sends field 80 as low
+does and measured like `low` (39 s against 46-52 s, 21-32 credits, under load), so `medium` and `high` are what
+`--think` adds; for speed a JSON caller uses `stop_at_json` (Karbon, low: 9 s).
 
 `--file` (also `--ref`; repeatable, a path on the server machine) sends a picture, video, sound file or PDF with the
 question. Karbon and Hydrogen watch and hear a video (a 20 s clip: dialogue, tone, ambient sound, cuts and

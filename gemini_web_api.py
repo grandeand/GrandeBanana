@@ -414,7 +414,43 @@ def model_name(name):
     return MODEL_ALIASES.get(name.lower(), name)
 
 
-async def ask_attempt(profile, prompt, model, left, files=()):
+def json_closed(text):
+    """True once the answer holds a whole top-level JSON object: the first "{" (after a code fence or words) opens it,
+    and it parses (strict=False: a model writes real line breaks inside strings)."""
+    start = text.find("{")
+    if start < 0:
+        return False
+    try:
+        obj, _ = json.JSONDecoder(strict=False).raw_decode(text[start:])
+    except ValueError:
+        return False
+    return isinstance(obj, dict)
+
+
+class _Streamed:
+    def __init__(self, text):
+        self.text = text
+
+
+async def _until_json(client, prompt, kwargs):
+    """12 Dec 2026 (stop_at_json): stream the answer and stop at the close of its JSON object. Karbon keeps a stream
+    open for 186-220 s after the answer is whole; leaving the stream here closes it and frees the account at once.
+    Thinking comes in chunk.thoughts, never in chunk.text, so it cannot be taken for the answer."""
+    text = ""
+    stream = client.generate_content_stream(prompt, **kwargs)
+    try:
+        async for chunk in stream:
+            whole = getattr(chunk, "text", "") or ""
+            text = whole if len(whole) >= len(text) else text + (getattr(chunk, "text_delta", "") or "")
+            if json_closed(text):
+                break
+    finally:
+        with contextlib.suppress(Exception):
+            await stream.aclose()
+    return _Streamed(text)
+
+
+async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False):
     """One try at a question: a fresh sign-in, a fresh temporary chat, the text answer within ASK_SECONDS. `files`
     (pictures, videos, sound) go with the question: Karbon and Hydrogen watch and hear a video; Neon answered every
     file on 12 Dec 2026 with "I only write text", which is told apart here as a model that takes no files."""
@@ -436,7 +472,10 @@ async def ask_attempt(profile, prompt, model, left, files=()):
         if files:
             kwargs["files"] = list(files)
         try:
-            response = await asyncio.wait_for(client.generate_content(prompt, **kwargs), limit)
+            if stop_at_json:
+                response = await asyncio.wait_for(_until_json(client, prompt, kwargs), limit)
+            else:
+                response = await asyncio.wait_for(client.generate_content(prompt, **kwargs), limit)
         except ValueError as exc:  # the library's "Unknown model name: ..., Available registered models: ..."
             return {"ok": False, "bad_model": True, "why": str(exc)[:300], "note": "unknown model"}
         except UsageLimitExceededError as exc:
@@ -471,7 +510,7 @@ async def ask_attempt(profile, prompt, model, left, files=()):
         await sign_out(profile, client, cookies, rotated, signed_in)
 
 
-async def ask(profile, prompt, model="", tries=3, budget=300, files=()):
+async def ask(profile, prompt, model="", tries=3, budget=300, files=(), stop_at_json=False):
     """A question answered in text: {"ok": true, "text", "model", "tries", "log"} or the failure, flagged as a
     drawing's is (need_cookies, limit, broken, transient), plus bad_model for a model the account does not have."""
     deadline = time.time() + budget
@@ -487,7 +526,7 @@ async def ask(profile, prompt, model="", tries=3, budget=300, files=()):
                 if not log:
                     result = {"ok": False, "why": "no time left"}
                 break
-            result = await ask_attempt(profile, prompt, model, left, files)
+            result = await ask_attempt(profile, prompt, model, left, files, stop_at_json)
             log.append(result.pop("note"))
             if result.get("ok") or result.get("limit") or result.get("need_cookies") or result.get("bad_model"):
                 break
@@ -599,12 +638,14 @@ def main():
         parser.add_argument("--tries", type=int, default=3)
         parser.add_argument("--budget", type=float, default=300)
         parser.add_argument("--file", action="append", default=[], help="a picture, video or sound file (repeatable)")
+        parser.add_argument("--stop-at-json", action="store_true", help="answer as soon as the reply's JSON object closes")
         args = parser.parse_args()
         with open(args.prompt_file, encoding="utf-8") as handle:
             prompt = handle.read()
         signal.signal(signal.SIGTERM, _ended)
         try:
-            result = asyncio.run(ask(args.profile, prompt, args.model, args.tries, args.budget, args.file))
+            result = asyncio.run(ask(args.profile, prompt, args.model, args.tries, args.budget, args.file,
+                                     args.stop_at_json))
         except KeyboardInterrupt:
             result = {"ok": False, "cancelled": True, "why": "called off"}
         except Exception as exc:  # noqa: BLE001

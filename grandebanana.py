@@ -1468,7 +1468,7 @@ ASK_BUDGET = 660  # seconds for them (one attempt is cut off after 300: Karbon u
 ASK_BUDGET_FILES = 840  # with files (one attempt is cut off after 300 too); the command line waits 900
 
 
-def ask(prompt, model="", label="", cancel=None, files=()):
+def ask(prompt, model="", label="", cancel=None, files=(), stop_at_json=False):
     """A question to a model of this account, answered in text (12 Dec 2026): {"ok": True, "text", "model"} or
     {"ok": False, "why", ...}. In the same queue as the drawings (one Gemini request of the account at a time), through
     the library only, in a fresh temporary chat. The image limit does not stop a question: it is the picture quota."""
@@ -1493,7 +1493,8 @@ def ask(prompt, model="", label="", cancel=None, files=()):
         def call(left, prompt_file):
             return _api(["--ask", "--profile", ACCOUNT, "--prompt-file", prompt_file, "--model", str(model or ""),
                          "--tries", str(ASK_TRIES), "--budget", str(int(left))]
-                        + [arg for f in files for arg in ("--file", f)], left + 30, cancel)
+                        + [arg for f in files for arg in ("--file", f)]
+                        + (["--stop-at-json"] if stop_at_json else []), left + 30, cancel)
 
         result, answer = _library(call, prompt, started, ASK_BUDGET_FILES if files else ASK_BUDGET, cancel, "ask")
         if result.get("ok"):
@@ -2198,7 +2199,8 @@ class Handler(BaseHTTPRequestHandler):
             QUEUE[0] += 1
         try:
             if self.path in ("/ask", "/sor"):
-                answer = ask(prompt, str(data.get("model") or ""), str(data.get("label") or ""), cancel, data.get("files") or [])
+                answer = ask(prompt, str(data.get("model") or ""), str(data.get("label") or ""), cancel, data.get("files") or [],
+                             data.get("stop_at_json") is True)  # 12 Dec 2026: answer once the reply's JSON closes
             else:
                 answer = draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
                               data.get("via") or "auto", cancel)

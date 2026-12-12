@@ -563,8 +563,10 @@ async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False
         if files and short and TEXT_ONLY.search(text) and model_name(model).lower().endswith("neon"):
             return {"ok": False, "bad_model": True, "why": f"this model takes no files here (karbon or gemini-4-hydrogen do): {text[:120]}",
                     "note": "text only"}
+        # 12 Dec 2026: asked again on the same account, Karbon said it again (three times in 23-30 s, then the
+        # question failed) while another account answered it; so it is not asked here again: "refused" sends it on.
         if short and TEXT_ONLY.search(text):
-            return {"ok": False, "transient": True, "why": f"the model turned the request down for now: {text[:140]}",
+            return {"ok": False, "refused": True, "why": f"the model turned the request down: {text[:140]}",
                     "note": "text only"}
         used = ""
         with contextlib.suppress(Exception):
@@ -598,7 +600,8 @@ async def ask(profile, prompt, model="", tries=3, budget=300, files=(), stop_at_
                 break
             result = await ask_attempt(profile, prompt, model, left, files, stop_at_json, think)
             log.append(result.pop("note"))
-            if result.get("ok") or result.get("limit") or result.get("need_cookies") or result.get("bad_model"):
+            if result.get("ok") or result.get("limit") or result.get("need_cookies") or result.get("bad_model") \
+                    or result.get("refused"):
                 break
             pause = PAUSES[min(len(log), len(PAUSES)) - 1]
             if len(log) >= tries or deadline - time.time() < pause + 20:

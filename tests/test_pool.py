@@ -359,6 +359,30 @@ class DispatchTests(PoolBase):
         code, answer = self.ask("--model", "gpt", "--account", "a")
         self.assertEqual((code, answer["bad_model"], answer["account"]), (1, True, "a"))
 
+    def test_a_question_turned_down_goes_to_the_next_account_at_once(self):
+        self.a.answers = [{"ok": False, "refused": True, "why": "the model turned the request down: dil modeliyim"}]
+        code, answer = self.ask()
+        self.assertEqual((code, answer["ok"], answer["account"]), (0, True, "b"))
+        self.assertNotIn("fallback", answer)
+
+    def test_a_question_every_account_turns_down_is_answered_by_hydrogen(self):
+        down = {"ok": False, "refused": True, "why": "the model turned the request down: dil modeliyim"}
+        self.a.answers = [dict(down)]
+        self.b.answers = [dict(down)]
+        code, answer = self.ask()
+        self.assertEqual((code, answer["ok"]), (0, True))
+        self.assertIn("gemini-4-hydrogen answered", answer["fallback"])
+        asked = [d["model"] for d in self.a.draws + self.b.draws]
+        self.assertEqual(sorted(asked), ["gemini-4-hydrogen", "karbon", "karbon"])
+
+    def test_hydrogen_turned_down_is_not_asked_again(self):
+        down = {"ok": False, "refused": True, "why": "the model turned the request down"}
+        self.a.answers = [dict(down)]
+        self.b.answers = [dict(down)]
+        code, answer = self.ask("--model", "gemini-4-hydrogen")
+        self.assertEqual((code, answer["ok"], answer.get("refused")), (1, False, True))
+        self.assertEqual(len(self.a.draws + self.b.draws), 2)
+
     def test_a_model_no_account_has_is_said_as_such(self):
         self.a.answers = [{"ok": False, "bad_model": True, "why": "Unknown model name: 'gpt'"}]
         self.b.answers = [{"ok": False, "bad_model": True, "why": "Unknown model name: 'gpt'"}]

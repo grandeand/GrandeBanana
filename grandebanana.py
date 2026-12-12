@@ -1555,7 +1555,8 @@ def ask(prompt, model="", label="", cancel=None, files=(), stop_at_json=False, t
             result = {"ok": True, "text": result.get("text", ""), "model": result.get("model", ""), "tries": result.get("tries"),
                       **({"think": result["think"]} if result.get("think") else {})}
         else:
-            result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "login", "tries", "cancelled", "bad_model")}
+            result = {k: v for k, v in result.items()
+                      if k in ("ok", "why", "limit", "login", "tries", "cancelled", "bad_model", "refused")}
         seconds = round(time.time() - started, 1)
         if answer.get("ok") or answer.get("need_cookies"):
             remember(session=session_from(answer, "ask"))
@@ -2058,7 +2059,28 @@ def _load(item, pictures=True, model=""):
             "room": max(1, int(report.get("asks_at_once") or 1)) if not pictures else 1}  # questions it runs at once
 
 
+FALLBACK_MODEL = "gemini-4-hydrogen"  # never said "I am a language model" in the logs up to 12 Dec 2026
+
+
 def dispatch(pool, body, path="/draw"):
+    """_dispatch, and for a question every account turned down ("I am only a language model": Karbon, 12 Dec 2026)
+    the same question once more with FALLBACK_MODEL; its answer says so in "fallback"."""
+    result, code = _dispatch(pool, body, path)
+    if path == "/draw" or result.get("ok") or not result.get("refused"):
+        return result, code
+    request = {}
+    with contextlib.suppress(ValueError, TypeError):
+        request = json.loads(body) or {}
+    if not isinstance(request, dict) or str(request.get("model") or "").lower() in (FALLBACK_MODEL, "hydrogen", "4 hydrogen"):
+        return result, code
+    asked = str(request.get("model") or "karbon")
+    again, again_code = _dispatch(pool, json.dumps({**request, "model": FALLBACK_MODEL}).encode(), path)
+    if not again.get("ok"):
+        return result, code
+    return {**again, "fallback": f"{asked} turned the question down on every account; {FALLBACK_MODEL} answered"}, again_code
+
+
+def _dispatch(pool, body, path="/draw"):
     """Draw (or ask) with an idle account of the pool; (answer naming its "account", exit code).
     The accounts it may use: those that answer, are not resting after their limit and are signed in. Among them, in
     order: one that has the model asked for, one with enough credits left for the request (DRAW_CREDITS and the
@@ -2124,11 +2146,13 @@ def dispatch(pool, body, path="/draw"):
         # 12 Dec 2026: the accounts do not offer the same models (one account had no Karbon while another did),
         # so a question for a model one account lacks goes to the next account too
         other_model = path != "/draw" and result.get("bad_model")
-        if code == 0 or not (code == 2 or result.get("limit") or result.get("login") or other_model):
+        refused = path != "/draw" and result.get("refused")  # 12 Dec 2026: Karbon's "I am only a language model"
+        if code == 0 or not (code == 2 or result.get("limit") or result.get("login") or other_model or refused):
             return result, code
         tried.add(item["name"])
         outs[item["name"]] = {"out": str(result.get("why") or "not drawn"), "limit": bool(result.get("limit")),
-                              "login": bool(result.get("login")), "down": code == 2, "bad_model": bool(other_model)}
+                              "login": bool(result.get("login")), "down": code == 2, "bad_model": bool(other_model),
+                              "refused": bool(refused)}
         last = result
     reasons = "; ".join(f"{name}: {out['out']}" for name, out in outs.items())
     answer = {"ok": False, "why": f"no account can {'draw' if path == '/draw' else 'answer'} now: {reasons}"}
@@ -2136,6 +2160,8 @@ def dispatch(pool, body, path="/draw"):
         answer["limit"] = True  # the ones still signed in all rest: later, not elsewhere
     if any(o.get("bad_model") for o in outs.values()) and not answer.get("limit"):
         answer["bad_model"] = True  # no account that answered has the model
+    if any(o.get("refused") for o in outs.values()) and not answer.get("limit"):
+        answer["refused"] = True  # the model turned it down wherever it was asked: dispatch tries FALLBACK_MODEL
     if last:
         answer["account"] = last["account"]
     return answer, 2 if outs and all(o.get("down") for o in outs.values()) else 1

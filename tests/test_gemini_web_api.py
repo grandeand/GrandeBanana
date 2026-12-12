@@ -674,17 +674,20 @@ class AskTests(Case):
         self.assert_has(result, ok=False, bad_model=True, tries=1)
         self.assertIn("takes no files", result["why"])
 
-    def test_karbon_turning_a_video_down_for_now_is_asked_again(self):
+    def test_karbon_turning_a_video_down_is_refused_at_once_for_another_account(self):
         self.write_jar(SIGNED_IN, rotated=time.time())
         notice = "İsteğinizi gerçekleştirebilecek şekilde programlanmadım. Ben yalnızca metin oluşturuyorum."
-        self.lib.answers = [(notice, []), (notice, []), ("the cork pops at 0:12", [])]
+        self.lib.answers = [(notice, []), ("the cork pops at 0:12", [])]
         result = asyncio.run(api.ask("acct", "what happens?", "karbon", tries=3, budget=120, files=["/clips/a.mp4"]))
-        self.assert_has(result, ok=True, text="the cork pops at 0:12", tries=3, log=["text only", "text only", "ok"])
+        self.assert_has(result, ok=False, refused=True, tries=1, log=["text only"])
 
-    def test_without_files_a_text_only_notice_is_asked_again(self):
+    def test_without_files_a_language_model_notice_is_refused_at_once(self):
         self.write_jar(SIGNED_IN, rotated=time.time())
-        self.lib.answers = [("İsteğinizi gerçekleştirebilecek şekilde programlanmadım. Ben yalnızca metin oluşturuyorum.", []), ("4", [])]
-        self.assert_has(self.ask(), ok=True, text="4", tries=2, log=["text only", "ok"])
+        for notice in ("Dil modeli olarak size bu konuda yardımcı olmak üzere tasarlanmadım.",
+                       "Ben bir dil modeliyim ve isteğinizi gerçekleştirebilecek şekilde tasarlanmadım.",
+                       "Ben yalnızca bir dil modeli olduğum için bu isteğinize yardımcı olamıyorum."):
+            self.lib.answers = [(notice, []), ("4", [])]
+            self.assert_has(self.ask(), ok=False, refused=True, tries=1, log=["text only"])
 
     def test_the_library_waits_out_a_silent_stream_for_the_whole_attempt(self):
         self.write_jar(SIGNED_IN, rotated=time.time())

@@ -807,6 +807,15 @@ class AskTests(Base):
         self.assertTrue(result["login"], result)
         self.assertEqual(self.notices(), ["login"])
 
+    def test_the_thinking_level_goes_to_the_library(self):
+        self.write_jar("signed-in-0")
+        self.plan(ask=[{"ok": True, "text": "4", "think": "low"}, {"ok": True, "text": "4"}])
+        self.assertEqual(gb.ask("2+2?", "karbon", think="low")["think"], "low")
+        self.assertNotIn("think", gb.ask("2+2?", "karbon"))
+        first, second = self.api_calls("ask")
+        self.assertEqual((first.get("think"), second.get("think")), ("low", None))
+        self.assertEqual(self.lines("log.jsonl")[-2]["think"], "low")
+
     def test_a_video_goes_with_the_question(self):
         self.write_jar("signed-in-0")
         folder = os.path.realpath(tempfile.mkdtemp(prefix="gb-clip-"))

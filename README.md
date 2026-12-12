@@ -119,7 +119,7 @@ scp server:<path> .
 ### Questions in text
 
 ```sh
-grandebanana ask "<question>" [--file clip.mp4] [--model karbon] [--account name] [--label project] [--plain]
+grandebanana ask "<question>" [--file clip.mp4] [--model karbon] [--think low] [--account name] [--label project] [--plain]
 ```
 
 The question goes to one model of the account in a fresh temporary chat and the answer comes back as text:
@@ -131,6 +131,12 @@ line passes the question to the next account. Questions wait in the same queue a
 library only (no page fallback), and the image limit's rest does not keep an account out. `POST /ask` (`/sor`) with
 `{"prompt", "model", "label", "id"}` is the HTTP form. Exit codes as for `draw`. Each question is its own chat: no
 memory of earlier questions.
+
+`--think low|medium|high` (also `düşük`, `orta`, `yüksek`; `"think"` in `POST /ask`) is the Gemini page's thinking
+level. The page sets two fields of its generate request for it and the library sets neither as the page does, so the
+level is put into the library's request before it goes out; without `--think` the request goes as the library makes
+it. Karbon on a small sum (12 Dec 2026): `low` 4-5 s and 16 credits, `medium` 5-12 s and 38, `high` 9-10 s and 47,
+the only one that also thinks out loud. A JSON-only caller that wants speed asks with `--think low`.
 
 `--file` (also `--ref`; repeatable, a path on the server machine) sends a picture, video, sound file or PDF with the
 question. Karbon and Hydrogen watch and hear a video (a 20 s clip: dialogue, tone, ambient sound, cuts and

@@ -1468,7 +1468,7 @@ ASK_BUDGET = 660  # seconds for them (one attempt is cut off after 300: Karbon u
 ASK_BUDGET_FILES = 840  # with files (one attempt is cut off after 300 too); the command line waits 900
 
 
-def ask(prompt, model="", label="", cancel=None, files=(), stop_at_json=False):
+def ask(prompt, model="", label="", cancel=None, files=(), stop_at_json=False, think=""):
     """A question to a model of this account, answered in text (12 Dec 2026): {"ok": True, "text", "model"} or
     {"ok": False, "why", ...}. In the same queue as the drawings (one Gemini request of the account at a time), through
     the library only, in a fresh temporary chat. The image limit does not stop a question: it is the picture quota."""
@@ -1494,11 +1494,13 @@ def ask(prompt, model="", label="", cancel=None, files=(), stop_at_json=False):
             return _api(["--ask", "--profile", ACCOUNT, "--prompt-file", prompt_file, "--model", str(model or ""),
                          "--tries", str(ASK_TRIES), "--budget", str(int(left))]
                         + [arg for f in files for arg in ("--file", f)]
-                        + (["--stop-at-json"] if stop_at_json else []), left + 30, cancel)
+                        + (["--stop-at-json"] if stop_at_json else [])
+                        + (["--think", str(think)] if think else []), left + 30, cancel)
 
         result, answer = _library(call, prompt, started, ASK_BUDGET_FILES if files else ASK_BUDGET, cancel, "ask")
         if result.get("ok"):
-            result = {"ok": True, "text": result.get("text", ""), "model": result.get("model", ""), "tries": result.get("tries")}
+            result = {"ok": True, "text": result.get("text", ""), "model": result.get("model", ""), "tries": result.get("tries"),
+                      **({"think": result["think"]} if result.get("think") else {})}
         else:
             result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "login", "tries", "cancelled", "bad_model")}
         seconds = round(time.time() - started, 1)
@@ -1506,6 +1508,7 @@ def ask(prompt, model="", label="", cancel=None, files=(), stop_at_json=False):
             remember(session=session_from(answer, "ask"))
         log(kind="ask", label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds,
             model=result.get("model") or str(model or ""), **({"cancelled": True} if result.get("cancelled") else {}),
+            **({"think": str(think)} if think else {}),
             files=len(files), prompt=prompt[:120])
         return result
 
@@ -2200,7 +2203,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path in ("/ask", "/sor"):
                 answer = ask(prompt, str(data.get("model") or ""), str(data.get("label") or ""), cancel, data.get("files") or [],
-                             data.get("stop_at_json") is True)  # 12 Dec 2026: answer once the reply's JSON closes
+                             data.get("stop_at_json") is True,  # 12 Dec 2026: answer once the reply's JSON closes
+                             str(data.get("think") or ""))  # 12 Dec 2026: the page's thinking level
             else:
                 answer = draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
                               data.get("via") or "auto", cancel)
@@ -2320,7 +2324,7 @@ def client(argv):
 
 
 def ask_client(argv):
-    """grandebanana ask "<question>" [--model karbon] [--account NAME] [--label X] [--plain] (12 Dec 2026)."""
+    """grandebanana ask "<question>" [--model karbon] [--think low] [--account NAME] [--label X] [--plain] (12 Dec 2026)."""
     parser = argparse.ArgumentParser(prog="grandebanana ask")
     parser.add_argument("prompt", nargs="?", help="the question; read from stdin when left out")
     parser.add_argument("--model", default="karbon",
@@ -2332,12 +2336,16 @@ def ask_client(argv):
     parser.add_argument("--file", "--ref", "--dosya", "--referans", dest="files", action="append", default=[],
                         help="a picture, video, sound or PDF to go with the question (a path on the server machine; "
                              "repeatable); karbon and gemini-4-hydrogen watch and hear videos, neon takes no files")
+    parser.add_argument("--think", "--dusunme", dest="think", default="",
+                        help="thinking level, as the Gemini page's: low (fastest, fewest credits), medium or high "
+                             "(also düşük, orta, yüksek); default: the library's own")
     parser.add_argument("--plain", "--duz", dest="plain", action="store_true",
                         help="print only the answer's text (the reason on stderr when there is none)")
     args = parser.parse_args(argv)
     prompt = args.prompt if args.prompt is not None else sys.stdin.read()
     body = json.dumps({"prompt": prompt, "model": args.model, "label": args.label,
-                       "files": [os.path.abspath(f) for f in args.files]}).encode()
+                       "files": [os.path.abspath(f) for f in args.files],
+                       **({"think": args.think} if args.think else {})}).encode()
     try:
         pool, chosen = pool_for(args.account)
     except SystemExit as exc:

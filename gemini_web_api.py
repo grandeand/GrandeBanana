@@ -427,6 +427,69 @@ def json_closed(text):
     return isinstance(obj, dict)
 
 
+# 12 Dec 2026: the Gemini page's thinking level ("Düşünme düzeyi": Düşük, Orta, Yüksek), read off the page's own requests
+# for the same question at each level. The page sets two fields of the generate request: 80 (1 low, 4 medium, 2 high)
+# and 17 ([[3]] low, [[1]] medium, [[2]] high); the library sends only 80 (1, or 2 with extended_thinking) and 17 as
+# [[0]], and puts field 80's number second to last in the model header (the page's header could not be seen; the
+# same number is put there). Karbon on a small sum the same day: low
+# 4-5 s and 16 credits, medium 5-12 s and 38, high 9-10 s and 47 with its thoughts.
+THINK = {"low": (1, 3), "medium": (4, 1), "high": (2, 2)}
+THINK_NAMES = {"low": "low", "düşük": "low", "dusuk": "low", "medium": "medium", "orta": "medium",
+               "high": "high", "yüksek": "high", "yuksek": "high"}
+MODEL_HEADER = "x-goog-ext-525001261-jspb"
+
+
+def think_level(name):
+    """low, medium or high (the Turkish names too), or "" for the library's own; ValueError for anything else."""
+    key = str(name or "").strip().lower()
+    if key in ("", "default"):
+        return ""
+    if key not in THINK_NAMES:
+        raise ValueError(f"unknown thinking level {name!r}: low, medium or high")
+    return THINK_NAMES[key]
+
+
+def thinking_request(level, headers, data):
+    """The library's generate request (headers, data) with the page's thinking level in it; any other request, or
+    one that does not look like the generate request, goes as it is."""
+    if level not in THINK or not isinstance(data, dict) or not isinstance(data.get("f.req"), str):
+        return headers, data
+    try:
+        outer = json.loads(data["f.req"])
+        inner = json.loads(outer[1])
+    except (ValueError, TypeError, IndexError, KeyError):
+        return headers, data
+    if not isinstance(inner, list) or len(inner) < 81:
+        return headers, data
+    effort, kind = THINK[level]
+    inner[80], inner[17] = effort, [[kind]]
+    outer[1] = json.dumps(inner, ensure_ascii=False, separators=(",", ":"))
+    data = {**data, "f.req": json.dumps(outer, ensure_ascii=False, separators=(",", ":"))}
+    headers = dict(headers or {})
+    with contextlib.suppress(ValueError, TypeError, KeyError):
+        header = json.loads(headers[MODEL_HEADER])
+        if isinstance(header, list) and len(header) >= 2 and isinstance(header[-2], int):
+            header[-2] = effort
+            headers[MODEL_HEADER] = json.dumps(header, ensure_ascii=False, separators=(",", ":"))
+    return headers, data
+
+
+def set_thinking(client, level):
+    """Send this signed-in client's generate requests at the thinking level; False when it cannot be done."""
+    live = getattr(client, "_live_client", None)
+    stream = getattr(live, "stream", None)
+    if level not in THINK or stream is None:
+        return False
+
+    def with_level(method, url, *args, headers=None, data=None, **kwargs):
+        if str(url).endswith("/StreamGenerate"):
+            headers, data = thinking_request(level, headers, data)
+        return stream(method, url, *args, headers=headers, data=data, **kwargs)
+
+    live.stream = with_level
+    return True
+
+
 class _Streamed:
     def __init__(self, text):
         self.text = text
@@ -450,7 +513,7 @@ async def _until_json(client, prompt, kwargs):
     return _Streamed(text)
 
 
-async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False):
+async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False, think=""):
     """One try at a question: a fresh sign-in, a fresh temporary chat, the text answer within ASK_SECONDS. `files`
     (pictures, videos, sound) go with the question: Karbon and Hydrogen watch and hear a video; Neon answered every
     file on 12 Dec 2026 with "I only write text", which is told apart here as a model that takes no files."""
@@ -466,6 +529,7 @@ async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False
             return failure
         signed_in = True
         client.watchdog_timeout = limit
+        thinking = bool(think) and set_thinking(client, think)  # the answer names the level only when it went out
         kwargs = {"temporary": True}
         if model:
             kwargs["model"] = model
@@ -505,14 +569,20 @@ async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False
         used = ""
         with contextlib.suppress(Exception):
             used = client._resolve_model_by_name(model).model_name if model else ""
-        return {"ok": True, "text": text, "model": used or model or "default", "note": "ok"}
+        return {"ok": True, "text": text, "model": used or model or "default", **({"think": think} if thinking else {}),
+                "note": "ok"}
     finally:
         await sign_out(profile, client, cookies, rotated, signed_in)
 
 
-async def ask(profile, prompt, model="", tries=3, budget=300, files=(), stop_at_json=False):
+async def ask(profile, prompt, model="", tries=3, budget=300, files=(), stop_at_json=False, think=""):
     """A question answered in text: {"ok": true, "text", "model", "tries", "log"} or the failure, flagged as a
-    drawing's is (need_cookies, limit, broken, transient), plus bad_model for a model the account does not have."""
+    drawing's is (need_cookies, limit, broken, transient), plus bad_model for a model the account does not have.
+    `think` is the page's thinking level (low, medium, high; THINK), "" for the library's own."""
+    try:
+        think = think_level(think)
+    except ValueError as exc:
+        return {"ok": False, "why": str(exc), "tries": 0, "log": []}
     deadline = time.time() + budget
     cookies, _ = load_jar(profile)
     if not any(c["name"] == "__Secure-1PSID" and c["value"] for c in cookies):
@@ -526,7 +596,7 @@ async def ask(profile, prompt, model="", tries=3, budget=300, files=(), stop_at_
                 if not log:
                     result = {"ok": False, "why": "no time left"}
                 break
-            result = await ask_attempt(profile, prompt, model, left, files, stop_at_json)
+            result = await ask_attempt(profile, prompt, model, left, files, stop_at_json, think)
             log.append(result.pop("note"))
             if result.get("ok") or result.get("limit") or result.get("need_cookies") or result.get("bad_model"):
                 break
@@ -639,13 +709,14 @@ def main():
         parser.add_argument("--budget", type=float, default=300)
         parser.add_argument("--file", action="append", default=[], help="a picture, video or sound file (repeatable)")
         parser.add_argument("--stop-at-json", action="store_true", help="answer as soon as the reply's JSON object closes")
+        parser.add_argument("--think", default="", help="thinking level: low, medium or high (default: the library's own)")
         args = parser.parse_args()
         with open(args.prompt_file, encoding="utf-8") as handle:
             prompt = handle.read()
         signal.signal(signal.SIGTERM, _ended)
         try:
             result = asyncio.run(ask(args.profile, prompt, args.model, args.tries, args.budget, args.file,
-                                     args.stop_at_json))
+                                     args.stop_at_json, args.think))
         except KeyboardInterrupt:
             result = {"ok": False, "cancelled": True, "why": "called off"}
         except Exception as exc:  # noqa: BLE001

@@ -694,6 +694,37 @@ class AskTests(Case):
         self.assertEqual(client.init_kwargs["timeout"], api.ASK_SECONDS)
         self.assertEqual(client.watchdog_timeout, api.ASK_SECONDS)
 
+    def test_the_thinking_level_is_set_on_the_signed_in_client(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("4", [])]
+        with mock.patch.object(api, "set_thinking") as setting:
+            result = asyncio.run(api.ask("acct", "2+2?", "karbon", budget=120, think="Düşük"))
+        self.assert_has(result, ok=True, think="low")
+        ((client, level), _), = setting.call_args_list
+        self.assertEqual((client, level), (self.client(), "low"))
+
+    def test_a_level_that_could_not_be_set_is_not_claimed(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("4", [])]
+        result = asyncio.run(api.ask("acct", "2+2?", "karbon", budget=120, think="low"))  # the stand-in has no stream
+        self.assert_has(result, ok=True, text="4")
+        self.assertNotIn("think", result)
+
+    def test_no_thinking_level_leaves_the_librarys_own(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("4", [])]
+        with mock.patch.object(api, "set_thinking") as setting:
+            result = self.ask()
+        self.assertNotIn("think", result)
+        setting.assert_not_called()
+
+    def test_an_unknown_thinking_level_is_said_before_signing_in(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        result = asyncio.run(api.ask("acct", "2+2?", "karbon", budget=120, think="max"))
+        self.assert_has(result, ok=False, tries=0)
+        self.assertIn("low, medium or high", result["why"])
+        self.assertEqual(self.lib.clients, [])
+
     def test_without_files_no_files_are_sent(self):
         self.write_jar(SIGNED_IN, rotated=time.time())
         self.lib.answers = [("4", [])]
@@ -710,6 +741,58 @@ class AskTests(Case):
         self.lib.answers = [("4", [])]
         self.ask()
         self.assertEqual({c["name"]: c["value"] for c in self.stored()["cookies"]}["__Secure-1PSIDTS"], "signed-in-ts-2")
+
+
+class ThinkingTests(unittest.TestCase):
+    """The Gemini page's thinking level (12 Dec 2026), put into the library's generate request."""
+    GENERATE = "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+
+    def request(self):
+        inner = [None] * 81
+        inner[0], inner[17], inner[79], inner[80] = ["2+2?"], [[0]], 8, 1
+        headers = {api.MODEL_HEADER: json.dumps([1, None, "x", 3, 8, 1, "session"]), "other": "kept"}
+        return headers, {"at": "token", "f.req": json.dumps([None, json.dumps(inner)])}
+
+    @staticmethod
+    def fields(headers, data):
+        inner = json.loads(json.loads(data["f.req"])[1])
+        return inner[80], inner[17], json.loads(headers[api.MODEL_HEADER])[-2]
+
+    def test_names(self):
+        for name, level in (("low", "low"), ("Düşük", "low"), ("dusuk", "low"), ("orta", "medium"), ("MEDIUM", "medium"),
+                            ("yüksek", "high"), ("high", "high"), ("", ""), ("default", ""), (None, "")):
+            self.assertEqual(api.think_level(name), level, name)
+        with self.assertRaises(ValueError):
+            api.think_level("max")
+
+    def test_each_level_sets_both_fields_and_the_model_header_as_the_page_does(self):
+        for level, expected in (("low", (1, [[3]], 1)), ("medium", (4, [[1]], 4)), ("high", (2, [[2]], 2))):
+            headers, data = api.thinking_request(level, *self.request())
+            self.assertEqual(self.fields(headers, data), expected, level)
+            self.assertEqual((headers["other"], data["at"]), ("kept", "token"))
+            inner = json.loads(json.loads(data["f.req"])[1])
+            self.assertEqual((inner[0], inner[79]), (["2+2?"], 8))
+
+    def test_anything_else_goes_as_it_is(self):
+        headers, data = self.request()
+        self.assertEqual(api.thinking_request("", headers, data), (headers, data))
+        for other in ({"f.req": "[[[\"rpc\", \"[]\", null, \"generic\"]]]"}, {"f.req": "not json"}, {"x": 1}, None):
+            self.assertEqual(api.thinking_request("high", headers, other), (headers, other))
+
+    def test_set_thinking_changes_only_the_generate_request(self):
+        sent = []
+        live = types.SimpleNamespace(stream=lambda method, url, **kw: sent.append((url, kw)) or "response")
+        client = types.SimpleNamespace(_live_client=live)
+        self.assertTrue(api.set_thinking(client, "low"))
+        headers, data = self.request()
+        self.assertEqual(live.stream("POST", self.GENERATE, params={"p": 1}, headers=headers, data=data), "response")
+        live.stream("POST", "https://gemini.google.com/upload", headers=headers, data=data)
+        (url, kw), (_, upload) = sent
+        self.assertEqual(self.fields(kw["headers"], kw["data"]), (1, [[3]], 1))
+        self.assertEqual(kw["params"], {"p": 1})
+        self.assertEqual(upload["data"], data)
+        self.assertFalse(api.set_thinking(types.SimpleNamespace(_live_client=None), "low"))
+        self.assertFalse(api.set_thinking(client, ""))
 
 
 class MainTests(Case):
@@ -735,6 +818,17 @@ class MainTests(Case):
         lines = self.run_main("--ask", "--profile", "acct", "--prompt-file", prompt, "--model", "carbon")
         self.assertEqual(len(lines), 1, lines)
         self.assert_has(json.loads(lines[0]), ok=True, text="dört", model="gemini-karbon")
+
+    def test_ask_takes_the_thinking_level(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("dört", [])]
+        prompt = os.path.join(self.dir, "q.txt")
+        with open(prompt, "w", encoding="utf-8") as handle:
+            handle.write("2+2?")
+        with mock.patch.object(api, "set_thinking") as setting:
+            (line,) = self.run_main("--ask", "--profile", "acct", "--prompt-file", prompt, "--model", "carbon", "--think", "high")
+        self.assert_has(json.loads(line), ok=True, think="high")
+        self.assertEqual(setting.call_args.args[1], "high")
 
     def test_the_accounts_credits_and_models_go_with_the_answer(self):
         self.write_jar(SIGNED_IN, rotated=time.time())

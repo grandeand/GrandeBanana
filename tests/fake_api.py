@@ -73,6 +73,7 @@ def main():
                                      **({"hang_tries": argv[argv.index("--hang-tries") + 1]} if "--hang-tries" in argv else {}),
                                      **({"tries": argv[argv.index("--tries") + 1]} if "--tries" in argv else {}),
                                      **({"model": argv[argv.index("--model") + 1]} if "--model" in argv else {}),
+                                     **({"think": argv[argv.index("--think") + 1]} if "--think" in argv else {}),
                                      **({"files": [argv[i + 1] for i, x in enumerate(argv) if x == "--file"]}
                                         if "--file" in argv else {}),
                                      **({"attempt_seconds": argv[argv.index("--attempt-seconds") + 1]}

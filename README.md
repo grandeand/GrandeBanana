@@ -119,7 +119,7 @@ scp server:<path> .
 ### Questions in text
 
 ```sh
-grandebanana ask "<question>" [--model karbon] [--account name] [--label project] [--plain]
+grandebanana ask "<question>" [--file clip.mp4] [--model karbon] [--account name] [--label project] [--plain]
 ```
 
 The question goes to one model of the account in a fresh temporary chat and the answer comes back as text:
@@ -131,6 +131,14 @@ line passes the question to the next account. Questions wait in the same queue a
 library only (no page fallback), and the image limit's rest does not keep an account out. `POST /ask` (`/sor`) with
 `{"prompt", "model", "label", "id"}` is the HTTP form. Exit codes as for `draw`. Each question is its own chat: no
 memory of earlier questions.
+
+`--file` (also `--ref`; repeatable, a path on the server machine) sends a picture, video, sound file or PDF with the
+question. Karbon and Hydrogen watch and hear a video (a 20 s clip: dialogue, tone, ambient sound, cuts and
+continuity errors, 13-190 s); Otomatik made up sound that was not there, and Neon answered every file with "I only
+write text", which comes back as `bad_model`. A question with files gets 300 s per attempt. The files follow the
+input-picture rules: a known type, and nothing from a state folder outside its `out/`. The account's credits
+(`usage_info` after sign-in) went down by 97 for one 20 s clip with Karbon on an Ultra account (5-hour window about
+48,000, weekly 967,680; a Pro account has 2,400 and 48,384).
 
 ## Status
 

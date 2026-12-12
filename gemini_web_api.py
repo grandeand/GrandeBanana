@@ -236,6 +236,34 @@ def answer_kind(text):
     return "refused"
 
 
+# 12 Dec 2026: what a signed-in client says of its account, for grandebanana.py's dispatcher: the credits left in
+# Gemini's 5-hour and weekly windows (the library reads them at sign-in and again after every answer, so knowing
+# them costs no request), the plan and the account's model names. Printed with the answer as "facts".
+FACTS = {}
+
+
+def note_facts(client):
+    """Keep in FACTS what this signed-in client knows of its account now (nothing it cannot read)."""
+    with contextlib.suppress(Exception):
+        info = client.usage_info or {}
+        tier = (info.get("tier") or {}).get("label")
+        if tier:
+            FACTS["tier"] = tier
+        for key, name in (("current_5h", "5h"), ("weekly", "week")):
+            metric = info.get(key) or {}
+            if isinstance(metric.get("remaining_credits"), (int, float)):
+                FACTS[f"left_{name}"] = metric["remaining_credits"]
+                FACTS[f"reset_{name}"] = metric.get("reset_at")
+    with contextlib.suppress(Exception):
+        names = sorted({m.model_name for m in client.list_models() or [] if getattr(m, "model_name", None)})
+        if names:
+            FACTS["models"] = names
+
+
+def with_facts(result):
+    return {**result, "facts": dict(FACTS)} if FACTS else result
+
+
 async def sign_in(client, rotated, left, patience=60):
     """Sign the client in and rotate __Secure-1PSIDTS when it is due. (failure with "note", or None; rotated).
     `patience`: the library's own request timeout, which also sets how long its stream may stay silent."""
@@ -265,7 +293,8 @@ async def sign_in(client, rotated, left, patience=60):
 
 async def sign_out(profile, client, cookies, rotated, signed_in):
     """After an attempt: write back the cookies of a session that signed in (never a guest's) and close the client."""
-    if signed_in:  # a guest session's cookies would overwrite the signed-in ones
+    if signed_in:
+        note_facts(client)  # a guest session's cookies would overwrite the signed-in ones
         try:
             save_jar(profile, merged(cookies, client._live_client.cookies.jar if client._live_client else []), rotated)
         except Exception:  # noqa: BLE001
@@ -424,11 +453,16 @@ async def ask_attempt(profile, prompt, model, left, files=()):
             return {"ok": False, "transient": True, "why": text[:160] or "empty answer", "note": text[:40] or "empty"}
         if short and LIMIT.search(text):
             return {"ok": False, "limit": True, "why": text[:160], "note": "limit"}
-        if files and short and TEXT_ONLY.search(text):
+        # "I only write text" / "I am not programmed to do that": Neon says it to every file; Karbon says it now and
+        # then, to a question with or without a file, and answers the same video on the next try (12 Dec 2026: a
+        # film clip it had watched twice was turned down three times in 13 s, then watched again). Only Neon's is
+        # a model that takes no files; Karbon's is asked again.
+        if files and short and TEXT_ONLY.search(text) and model_name(model).lower().endswith("neon"):
             return {"ok": False, "bad_model": True, "why": f"this model takes no files here (karbon or gemini-4-hydrogen do): {text[:120]}",
                     "note": "text only"}
-        if short and TEXT_ONLY.search(text):  # without files: Karbon under load (12 Dec 2026), asked again
-            return {"ok": False, "transient": True, "why": text[:160], "note": "text only"}
+        if short and TEXT_ONLY.search(text):
+            return {"ok": False, "transient": True, "why": f"the model turned the request down for now: {text[:140]}",
+                    "note": "text only"}
         used = ""
         with contextlib.suppress(Exception):
             used = client._resolve_model_by_name(model).model_name if model else ""
@@ -487,6 +521,7 @@ async def check(profile):
             except Exception as exc:  # noqa: BLE001
                 rotation = type(exc).__name__
             save_jar(profile, merged(cookies, client._live_client.cookies.jar), rotated)
+            note_facts(client)
             return {"ok": True, "status": status, "rotation": rotation}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "need_cookies": True, "status": "INIT_ERROR", "why": f"init: {type(exc).__name__} {str(exc)[:100]}"}
@@ -538,13 +573,14 @@ def _ended(signum, frame):
 
 
 def main():
+    FACTS.clear()
     if "--probe" in sys.argv:
         profile = sys.argv[sys.argv.index("--probe") + 1]
         try:
             result = asyncio.run(probe(profile))
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "status": "INIT_ERROR", "why": f"{type(exc).__name__}: {str(exc)[:120]}"}
-        print(json.dumps(result, ensure_ascii=False), flush=True)
+        print(json.dumps(with_facts(result), ensure_ascii=False), flush=True)
         return
     if "--check" in sys.argv:
         profile = sys.argv[sys.argv.index("--check") + 1]
@@ -552,7 +588,7 @@ def main():
             result = asyncio.run(check(profile))
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "need_cookies": True, "status": "INIT_ERROR", "why": f"{type(exc).__name__}: {str(exc)[:120]}"}
-        print(json.dumps(result, ensure_ascii=False), flush=True)
+        print(json.dumps(with_facts(result), ensure_ascii=False), flush=True)
         return
     if "--ask" in sys.argv:
         parser = argparse.ArgumentParser()
@@ -573,7 +609,7 @@ def main():
             result = {"ok": False, "cancelled": True, "why": "called off"}
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "broken": True, "why": f"{type(exc).__name__}: {str(exc)[:160]}"}
-        print(json.dumps(result, ensure_ascii=False), flush=True)
+        print(json.dumps(with_facts(result), ensure_ascii=False), flush=True)
         return
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", required=True)
@@ -601,7 +637,7 @@ def main():
         result = {"ok": False, "cancelled": True, "why": "called off"}
     except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "broken": True, "why": f"{type(exc).__name__}: {str(exc)[:160]}"}
-    print(json.dumps(result, ensure_ascii=False), flush=True)
+    print(json.dumps(with_facts(result), ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

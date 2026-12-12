@@ -227,12 +227,100 @@ class DispatchTests(PoolBase):
     def test_the_pool_order_breaks_a_tie(self):
         self.assertEqual(self.draw()[1]["account"], "a")
 
-    def test_a_busy_account_is_passed_over_and_with_all_busy_the_shortest_queue(self):
+    def test_a_busy_account_is_passed_over(self):
         self.a.status.update(busy=True, queue=1)
         self.b.status["usage"] = {"pictures_5h": 40}
         self.assertEqual(self.draw()[1]["account"], "b")
-        self.b.status.update(busy=True, queue=2)
+
+    def later(self, seconds, change):
+        timer = threading.Timer(seconds, change)
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+    def test_with_all_busy_the_request_waits_for_the_first_account_that_is_free(self):
+        self.a.status.update(busy=True, queue=1)
+        self.b.status.update(busy=True, queue=3)
+        self.later(1.5, lambda: self.b.status.update(busy=False, queue=0))  # b ends first, though its queue was longer
+        with mock.patch.object(gb, "LINE_POLL", 0.2):
+            started = time.time()
+            self.assertEqual(self.draw()[1]["account"], "b")
+        self.assertGreater(time.time() - started, 1.4)
+        self.assertEqual(gb._read_json(os.path.join(self.tmp, ".pool-line.json"), None), [])
+
+    def test_after_line_max_the_request_queues_on_the_best_busy_account(self):
+        self.a.status.update(busy=True, queue=2)
+        self.b.status.update(busy=True, queue=1)
+        with mock.patch.object(gb, "LINE_POLL", 0.2), mock.patch.object(gb, "LINE_MAX", 0.5):
+            self.assertEqual(self.draw()[1]["account"], "b")
+
+    def test_requests_waiting_in_the_line_get_the_free_accounts_in_the_order_they_came(self):
+        self.a.status.update(busy=True, queue=1)
+        self.b.status.update(busy=True, queue=1)
+        got = []
+
+        def one(prompt):
+            got.append((prompt, gb.dispatch(gb.load_pool(), json.dumps({"prompt": prompt}).encode())[0]["account"]))
+
+        with mock.patch.object(gb, "LINE_POLL", 0.1):
+            first = threading.Thread(target=one, args=("first",))
+            first.start()
+            path = os.path.join(self.tmp, ".pool-line.json")
+            self.assertTrue(wait_until(lambda: len(gb._read_json(path, [])) == 1))
+            second = threading.Thread(target=one, args=("second",))
+            second.start()
+            self.assertTrue(wait_until(lambda: len(gb._read_json(path, [])) == 2))
+            time.sleep(0.5)
+            self.b.status.update(busy=False, queue=0)  # one free account: the request that came first gets it
+            self.assertTrue(wait_until(lambda: len(got) == 1))
+            self.assertEqual(got, [("first", "b")])
+            self.a.status.update(busy=False, queue=0)
+            first.join(10)
+            second.join(10)
+        self.assertEqual(got, [("first", "b"), ("second", "a")])
+
+    def test_the_account_with_the_most_credits_left_first(self):
+        self.a.status["credits"] = {"tier": "PRO", "left": 2300}
+        self.b.status["credits"] = {"tier": "ULTRA", "left": 47000}
+        self.assertEqual(self.draw()[1]["account"], "b")
+        self.b.status["credits"] = {"tier": "ULTRA", "left": None}  # unknown: after an Ultra, before a Pro
+        self.assertEqual(self.draw()[1]["account"], "b")
+        self.a.status["credits"] = {"tier": "ULTRA", "left": 47500}
         self.assertEqual(self.draw()[1]["account"], "a")
+
+    def test_an_account_short_of_credits_is_used_only_when_no_other_can_take_the_request(self):
+        self.a.status["credits"] = {"left": 20}
+        self.b.status.update(busy=True, queue=1, credits={"left": 30000})
+        self.later(1, lambda: self.b.status.update(busy=False, queue=0))
+        with mock.patch.object(gb, "LINE_POLL", 0.2):
+            self.assertEqual(self.draw()[1]["account"], "b")  # a picture (25 credits) waits for b
+        self.b.status.update(busy=True, queue=1)
+        self.assertEqual(self.ask("--model", "hydrogen")[1]["account"], "a")  # a question (10) does not wait
+        self.b.status.update(busy=False, queue=0)
+        self.b.status["credits"] = {"left": 10}
+        self.assertEqual(self.draw()[1]["account"], "a")  # all short: still tried, Gemini says the last word
+
+    def test_a_question_goes_only_to_accounts_with_its_model(self):
+        self.a.status["credits"] = {"left": 2400, "models": ["gemini-4-hydrogen", "gemini-neon", "gemini-otomatik"]}
+        self.b.status["credits"] = {"left": 100, "models": ["gemini-4-hydrogen", "gemini-karbon"]}
+        self.assertEqual(self.ask()[1]["account"], "b")  # karbon by default
+        self.assertEqual(self.ask("--model", "Gemini 4 Carbon")[1]["account"], "b")
+        self.assertEqual(self.ask("--model", "auto")[1]["account"], "a")
+        self.assertEqual(self.a.paths, ["/ask"])
+        self.b.status.update(busy=True, queue=1)
+        self.later(1, lambda: self.b.status.update(busy=False, queue=0))
+        with mock.patch.object(gb, "LINE_POLL", 0.2):
+            self.assertEqual(self.ask()[1]["account"], "b")  # waits for the account with Karbon
+        self.assertEqual(self.a.paths, ["/ask"])
+        self.b.status["credits"]["models"] = ["gemini-neon"]  # no account says it has it: the library decides
+        self.assertEqual(self.ask()[1]["account"], "a")
+
+    def test_has_model(self):
+        names = ["gemini-otomatik", "gemini-4-hydrogen", "gemini-neon", "gemini-karbon"]
+        for wanted in ("karbon", "carbon", "gemini-4-karbon", "4 Carbon", "neon", "gemini-4-neon", "hydrogen",
+                       "gemini-4-hydrogen", "auto", "otomatik", "", "default"):
+            self.assertTrue(gb.has_model(names, wanted), wanted)
+        self.assertFalse(gb.has_model(["gemini-neon", "gemini-otomatik"], "karbon"))
+        self.assertTrue(gb.has_model(None, "karbon"))
 
     def test_an_older_server_without_a_queue_counts_busy_as_one(self):
         del self.a.status["queue"]

@@ -68,6 +68,7 @@ class FakeLibrary:
         self.models = []  # the model each generate_content was asked for (None: the account's default)
         self.registry = {"karbon": "gemini-karbon", "neon": "gemini-neon"}  # what _resolve_model_by_name knows
         self.cache_seen = []  # the library cache files init found in GEMINI_COOKIE_PATH
+        self.usage, self.model_list = None, None  # what usage_info and list_models give (None: no such attribute)
 
     def modules(self):
         lib = self
@@ -104,6 +105,17 @@ class FakeLibrary:
 
             def _resolve_model_by_name(self, name):
                 return types.SimpleNamespace(model_name=lib.registry[name])
+
+            @property
+            def usage_info(self):
+                if lib.usage is None:
+                    raise AttributeError("usage_info")
+                return lib.usage
+
+            def list_models(self):
+                if lib.model_list is None:
+                    raise AttributeError("list_models")
+                return [types.SimpleNamespace(model_name=name) for name in lib.model_list]
 
             async def close(self):
                 """Like the library: a session that signed in leaves its cookies in the cache folder."""
@@ -662,6 +674,13 @@ class AskTests(Case):
         self.assert_has(result, ok=False, bad_model=True, tries=1)
         self.assertIn("takes no files", result["why"])
 
+    def test_karbon_turning_a_video_down_for_now_is_asked_again(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        notice = "İsteğinizi gerçekleştirebilecek şekilde programlanmadım. Ben yalnızca metin oluşturuyorum."
+        self.lib.answers = [(notice, []), (notice, []), ("the cork pops at 0:12", [])]
+        result = asyncio.run(api.ask("acct", "what happens?", "karbon", tries=3, budget=120, files=["/clips/a.mp4"]))
+        self.assert_has(result, ok=True, text="the cork pops at 0:12", tries=3, log=["text only", "text only", "ok"])
+
     def test_without_files_a_text_only_notice_is_asked_again(self):
         self.write_jar(SIGNED_IN, rotated=time.time())
         self.lib.answers = [("İsteğinizi gerçekleştirebilecek şekilde programlanmadım. Ben yalnızca metin oluşturuyorum.", []), ("4", [])]
@@ -716,6 +735,25 @@ class MainTests(Case):
         lines = self.run_main("--ask", "--profile", "acct", "--prompt-file", prompt, "--model", "carbon")
         self.assertEqual(len(lines), 1, lines)
         self.assert_has(json.loads(lines[0]), ok=True, text="dört", model="gemini-karbon")
+
+    def test_the_accounts_credits_and_models_go_with_the_answer(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("dört", [])]
+        self.lib.usage = {"tier": {"id": 3, "label": "ULTRA"},
+                          "current_5h": {"remaining_credits": 47900, "reset_at": "2026-12-12T21:00:00+03:00"},
+                          "weekly": {"remaining_credits": 967000, "reset_at": "2026-12-15T03:00:00+03:00"}}
+        self.lib.model_list = ["gemini-karbon", "gemini-neon", "gemini-karbon"]
+        prompt = os.path.join(self.dir, "q.txt")
+        with open(prompt, "w", encoding="utf-8") as handle:
+            handle.write("2+2?")
+        (line,) = self.run_main("--ask", "--profile", "acct", "--prompt-file", prompt, "--model", "carbon")
+        self.assertEqual(json.loads(line)["facts"], {
+            "tier": "ULTRA", "left_5h": 47900, "reset_5h": "2026-12-12T21:00:00+03:00", "left_week": 967000,
+            "reset_week": "2026-12-15T03:00:00+03:00", "models": ["gemini-karbon", "gemini-neon"]})
+        self.lib.usage = self.lib.model_list = None  # a client that cannot say: no facts, nothing left from before
+        self.lib.answers = [("dört", [])]
+        (line,) = self.run_main("--ask", "--profile", "acct", "--prompt-file", prompt, "--model", "carbon")
+        self.assertNotIn("facts", json.loads(line))
 
     def test_probe_without_jar_prints_one_json_line(self):
         lines = self.run_main("--probe", "acct")

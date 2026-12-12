@@ -64,10 +64,11 @@ Several accounts
 - The pool file (GRANDEBANANA_POOL, environment only; default pool.json next to this file) lists their state
   folders: {"instances": ["state", "state-second"]} (relative to the pool file's folder, or absolute). Two instances
   that share an account, a state folder or a port stop the command with a message.
-- `grandebanana draw` without --account sends the picture to an idle account: one that answers, is not resting
-  after its limit, is signed in and has the fewest pictures in the last 5 hours; when all are busy, the one with
-  the shortest queue. When that account hits its limit, turns out signed out or does not answer, the next one gets
-  the request. `--account NAME` (`--hesap`) sends it to that account only. The answer names the "account".
+- `grandebanana draw` (and `ask`) without --account sends the request to an idle account: one that answers, is not
+  resting after its limit, is signed in and has the model asked for; of those the one with the most Gemini credits
+  left (as its last request read them), then the fewest pictures in the last 5 hours. When every such account is
+  busy, the request waits in the pool's line (.pool-line.json, first come first served) for the first one that is
+  free. When that account hits its limit, turns out signed out or does not answer, the next one gets the request. `--account NAME` (`--hesap`) sends it to that account only. The answer names the "account".
   This happens when the command's own state folder is in the pool and GRANDEBANANA_STATE is not set; with
   GRANDEBANANA_STATE set the command talks to that server only, as before.
 - `grandebanana status` reports every account of the pool ("accounts"), `--account NAME` one of them.
@@ -239,6 +240,10 @@ SPELLS = {}  # caller -> {"fails": [library failure times], "until": when its pa
 configure()
 
 DRAW_LOCK = threading.Lock()
+# 12 Dec 2026: the requests waiting for DRAW_LOCK take their turns in the order they came (a plain lock lets any
+# waiter in, and the one polling for its cancel let a later request overtake an earlier one).
+LINE = []
+LINE_COND = threading.Condition()
 STATUS_LOCK = threading.Lock()
 PROBE_LOCK = threading.Lock()
 PROBE_FRESH = 60  # seconds a session check stays good enough for `grandebanana status`
@@ -1150,7 +1155,11 @@ def _api(args, timeout, cancel=None):
     try:
         run = _run([API_PYTHON, API_SCRIPT, *args], timeout, cancel, env)
         lines = (run.stdout or "").strip().splitlines()
-        return json.loads(lines[-1]) if lines else {"ok": False, "broken": True, "why": f"no answer (exit {run.returncode})"}
+        answer = json.loads(lines[-1]) if lines else {"ok": False, "broken": True, "why": f"no answer (exit {run.returncode})"}
+        facts = answer.pop("facts", None) if isinstance(answer, dict) else None
+        if isinstance(facts, dict) and facts:  # the account's credits and models, for the pool's dispatcher
+            remember(credits=facts)
+        return answer
     except StepCancelled:
         return {"ok": False, "cancelled": True, "why": CANCELLED_WHY}
     except subprocess.TimeoutExpired:
@@ -1276,19 +1285,37 @@ def _library(call, text, started, budget, cancel=None, source="draw"):
 
 @contextlib.contextmanager
 def _turn(cancel=None):
-    """DRAW_LOCK for one request: True once it is this request's turn. With `cancel`, a request called off while it
-    waits leaves the queue at once (False, the lock not taken) instead of waiting for the drawing ahead of it."""
-    if cancel is None:
-        DRAW_LOCK.acquire()
-    else:
-        while not DRAW_LOCK.acquire(timeout=CANCEL_POLL):
-            if cancel():
-                yield False
-                return
+    """DRAW_LOCK for one request: True once it is this request's turn, first come first served (LINE). With
+    `cancel`, a request called off while it waits leaves the queue at once (False, the lock not taken) instead of
+    waiting for the drawing ahead of it."""
+    me, turn = object(), False
+    with LINE_COND:
+        LINE.append(me)
+    try:
+        while True:
+            with LINE_COND:
+                if LINE[0] is me and DRAW_LOCK.acquire(blocking=False):
+                    LINE.pop(0)
+                    turn = True
+                    break
+                LINE_COND.wait(CANCEL_POLL)
+            if cancel is not None and cancel():
+                break
+    finally:
+        if not turn:
+            with LINE_COND:
+                if me in LINE:
+                    LINE.remove(me)
+                LINE_COND.notify_all()
+    if not turn:
+        yield False
+        return
     try:
         yield True
     finally:
         DRAW_LOCK.release()
+        with LINE_COND:
+            LINE_COND.notify_all()
 
 
 def spell_of(label):
@@ -1538,6 +1565,28 @@ def _event(data, name):
     return {**_when(float(event.pop("at", 0) or 0)), **event} if event else None
 
 
+def _stamp(text):
+    """The time of an ISO date the library gives (a window's reset), or None."""
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(text)).timestamp() if text else None
+    except ValueError:
+        return None
+
+
+def credits_now(data):
+    """What the account's last signed-in request read of its Gemini credits (12 Dec 2026): the plan, the credits left
+    in the 5-hour and weekly windows, their resets and the account's models, with "left": what it can still spend
+    now, the smaller of the windows not reset since. "left" is None when no window is known: unknown, not empty."""
+    seen = _event(data, "credits")
+    if not seen:
+        return None
+    windows = [seen.get(f"left_{name}") for name in ("5h", "week")
+               if isinstance(seen.get(f"left_{name}"), (int, float))
+               and not ((_stamp(seen.get(f"reset_{name}")) or float("inf")) <= time.time())]
+    return {**seen, "left": min(windows) if windows else None}
+
+
 def probe_session():
     """A real, read-only session check (gemini_web_api.py --probe): no rotation, no jar write, no draw lock."""
     started = time.time()
@@ -1667,6 +1716,7 @@ def status_report(probe=True, force=False, server=None):
         "awaiting_login": bool(waiting),
         "signed_out": signed_out,
         "usage": {name: value for name, value in usage().items() if name != "recent"},
+        "credits": credits_now(data),
         "profile_accounts": accounts,
         "ready": not problems,
         "summary": "ready" if not problems else "not ready: " + "; ".join(problems),
@@ -1739,6 +1789,15 @@ def status_command(argv):
 # pick the same idle account.
 
 CLAIM_MAX = 1200  # seconds a command line's claim on an account counts at most (its request gives up after 900)
+# 12 Dec 2026: the dispatcher reads each account's credits from its last request (Gemini's 5-hour and weekly windows).
+# What a request costs, measured that day on an Ultra account: a picture 25 credits, a short question 2, a question
+# with a 20 s video 53-97. An account with less than that left is tried only when no other one can take it.
+DRAW_CREDITS = 25
+ASK_CREDITS = 10
+ASK_FILES_CREDITS = 150
+UNKNOWN_CREDITS = 10000  # an account whose credits are not known yet: after an Ultra (48000), before a Pro (2400)
+LINE_POLL = 2  # seconds between looks for a free account while a request waits in the pool's line
+LINE_MAX = 3600  # a request that waited this long in the line goes to the account with the shortest queue
 
 
 def pool_file():
@@ -1867,11 +1926,43 @@ def _claims(add=None, drop=None):
     return claims
 
 
+def _line(token, since=None, drop=False):
+    """The pool's line of command lines waiting for a free account (12 Dec 2026), first come first served:
+    [[pid, since, token], ...] by arrival, a gone process or a very old entry no longer in it. `since` adds this
+    request (its first arrival: a request passed on after a limit keeps its place), `drop` takes it out.
+    Call it under _pool_lock."""
+    path = os.path.join(os.path.dirname(pool_file()), ".pool-line.json")
+    data = _read_json(path, [])
+    line = []
+    for entry in data if isinstance(data, list) else ():
+        with contextlib.suppress(TypeError, ValueError, IndexError):
+            pid, at, who = int(entry[0]), float(entry[1]), str(entry[2])
+            if time.time() - at < LINE_MAX + CLAIM_MAX and _alive(pid) and not (drop and who == token):
+                line.append([pid, at, who])
+    if since is not None and not any(e[2] == token for e in line):
+        line.append([os.getpid(), since, token])
+    line.sort(key=lambda e: e[1])
+    if since is not None or drop or len(line) != len(data if isinstance(data, list) else ()):
+        with contextlib.suppress(OSError):
+            _write_json(path, line)
+    return line
+
+
+def has_model(names, wanted):
+    """Whether an account with these model names (gemini-karbon, gemini-4-hydrogen, gemini-neon, gemini-otomatik on
+    12 Dec 2026) has the model a question asks for; True when either is unknown."""
+    wanted = str(wanted or "").strip().lower().replace(" ", "-").replace("carbon", "karbon")
+    if not wanted or wanted == "default" or not names:
+        return True
+    key = {"auto": "otomatik"}.get(wanted.rsplit("-", 1)[-1], wanted.rsplit("-", 1)[-1])
+    return any(str(n).lower() == wanted or str(n).lower().rsplit("-", 1)[-1] == key for n in names)
+
+
 def _post(port, body, path="/draw"):
     """(answer, exit code) of one draw (or /ask) request to the server on port: 0 drawn, 1 not drawn, 2 no answer."""
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers={"Content-Type": "application/json"})
-    try:
-        result = json.loads(urllib.request.urlopen(request, timeout=900).read())
+    try:  # a question with files may take ASK_BUDGET_FILES (840 s) once its turn comes
+        result = json.loads(urllib.request.urlopen(request, timeout=900 if path == "/draw" else 1200).read())
     except urllib.error.HTTPError as exc:  # the server refused the request (an empty prompt): its answer says why
         with exc:
             try:
@@ -1883,9 +1974,10 @@ def _post(port, body, path="/draw"):
     return result, 0 if result.get("ok") else 1
 
 
-def _load(item, pictures=True):
+def _load(item, pictures=True, model=""):
     """What the dispatcher needs of one instance, from its fast status report (no session check):
-    {"out": why it cannot take a picture now, or None; "queue"; "recent"; and "limit" / "login" / "down"}.
+    {"out": why it cannot take a picture now, or None; "queue"; "recent"; "left" (credits, None when unknown);
+    "lacks" (the model asked for is not among the account's); and "limit" / "login" / "down"}.
     pictures=False (a question): the image limit's rest does not keep the account out."""
     try:
         report = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{item['port']}/status?fast=1", timeout=20).read())
@@ -1899,33 +1991,70 @@ def _load(item, pictures=True):
     if report.get("awaiting_login") or report.get("signed_out"):
         return {"out": str(report.get("summary") or "not signed in").removeprefix("not ready: "), "login": True}
     queue = report.get("queue")
+    credits = report.get("credits") if isinstance(report.get("credits"), dict) else {}
+    left = credits.get("left")
     return {"out": None, "queue": int(queue) if isinstance(queue, int) else int(bool(report.get("busy"))),
-            "recent": int((report.get("usage") or {}).get("pictures_5h") or 0)}
+            "recent": int((report.get("usage") or {}).get("pictures_5h") or 0),
+            "left": left if isinstance(left, (int, float)) else None,
+            "lacks": not has_model(credits.get("models"), model)}
 
 
 def dispatch(pool, body, path="/draw"):
-    """Draw with an idle account of the pool; (answer naming its "account", exit code). The pick: an account that
-    answers, is not resting after its limit and is signed in; the one with the fewest requests running (its own
-    queue, or the claims of other command lines on it), then the fewest pictures in the last five hours, then the
-    pool's order. When that account hits its limit, turns out signed out or does not answer, the next one gets the
+    """Draw (or ask) with an idle account of the pool; (answer naming its "account", exit code).
+    The accounts it may use: those that answer, are not resting after their limit and are signed in. Among them, in
+    order: one that has the model asked for, one with enough credits left for the request (DRAW_CREDITS and the
+    like), one with no request running (its own queue, or the claims of other command lines on it), the most
+    credits left (UNKNOWN_CREDITS when not known yet), the fewest pictures in the last five hours, the pool's order.
+    While every account it would use is busy, the request waits in the pool's line (12 Dec 2026, _line) and takes
+    the first one that is free once the requests that came before it have theirs; after LINE_MAX it queues on the
+    best one. When that account hits its limit, turns out signed out or does not answer, the next one gets the
     request; a refusal or another failure is the answer."""
+    request = {}
+    with contextlib.suppress(ValueError, TypeError):
+        request = json.loads(body) or {}
+    asking = path != "/draw"
+    model = str(request.get("model") or "") if asking and isinstance(request, dict) else ""
+    cost = (ASK_FILES_CREDITS if request.get("files") else ASK_CREDITS) if asking else DRAW_CREDITS
+    token, came = f"{os.getpid()}-{threading.get_ident()}-{time.time()}", time.time()
     tried, outs, last = set(), {}, None
     while True:
+        item = None
         with _pool_lock():
             left = [i for i in pool if i["name"] not in tried]
-            with ThreadPoolExecutor(max_workers=max(1, len(left))) as workers:
-                loads = list(workers.map(lambda i: _load(i, path == "/draw"), left))
-            claims, choices = _claims(), []
-            for index, (item, load) in enumerate(zip(left, loads)):
-                if load["out"]:
-                    outs[item["name"]] = load
-                    continue
-                running = max(load["queue"], len(claims.get(item["name"], [])))
-                choices.append((running, load["recent"], index, item))
-            if not choices:
+            place = next((n for n, e in enumerate(_line(token, came)) if e[2] == token), 0)
+            if not left:
+                _line(token, drop=True)
                 break
-            item = min(choices, key=lambda choice: choice[:3])[3]
-            _claims(add=item["name"])
+            if place < len(left):  # further back in the line there is nothing to look at yet
+                with ThreadPoolExecutor(max_workers=len(left)) as workers:
+                    loads = list(workers.map(lambda i: _load(i, not asking, model), left))
+                claims, choices = _claims(), []
+                for index, (each, load) in enumerate(zip(left, loads)):
+                    if load["out"]:
+                        outs[each["name"]] = load
+                        continue
+                    outs.pop(each["name"], None)
+                    running = max(load["queue"], len(claims.get(each["name"], [])))
+                    credits = load["left"]
+                    choices.append(((load["lacks"], credits is not None and credits < cost, running,
+                                     -(UNKNOWN_CREDITS if credits is None else credits), load["recent"], index), each))
+                if not choices:
+                    _line(token, drop=True)
+                    break
+                best = min(choices, key=lambda choice: choice[0])
+                # free accounts that suit the request: with its model and enough credits, unless no account that
+                # answered has them (then the library and Gemini say the last word)
+                free = [c for c in choices if c[0][2] == 0 and c[0][:2] == best[0][:2]]
+                if place < len(free):
+                    item = min(free, key=lambda choice: choice[0])[1]
+                elif time.time() - came > LINE_MAX:
+                    item = best[1]
+                if item:
+                    _claims(add=item["name"])
+                    _line(token, drop=True)
+        if item is None:
+            time.sleep(LINE_POLL)
+            continue
         try:
             result, code = _post(item["port"], body, path)
         finally:

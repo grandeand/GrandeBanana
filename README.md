@@ -224,10 +224,21 @@ echo '{"instances": ["state", "state-second"]}' > pool.json
 ./grandebanana status
 ```
 
-- `draw` without `--account` picks an account that answers, is not resting after its limit and is signed in: the
-  one with the fewest requests running (its queue, or the claims of other command lines that are drawing with it,
-  kept in `.pool-claims.json`), then the fewest pictures in the last five hours, then the pool's order. So
-  requests spread over the accounts and two command lines started at once get two accounts.
+- `draw` and `ask` without `--account` pick an account that answers, is not resting after its limit and is signed
+  in. Among those, in order: one with the model asked for, one with enough Gemini credits left for the request
+  (about 25 for a picture, 10 for a question, 150 for a question with files), one with no request running (its
+  queue, or the claims of other command lines that are using it, kept in `.pool-claims.json`), the most credits
+  left, the fewest pictures in the last five hours, the pool's order. So requests spread over the accounts, two
+  command lines started at once get two accounts, the Ultra accounts are used before the Pro one, and a question
+  for Karbon never goes to an account without it.
+- Credits and models come from each account's last request: the library reads the plan, the credits left in
+  Gemini's 5-hour and weekly windows and the model names at every sign-in and after every answer, and the server
+  keeps them (`credits` in `status`; a window past its reset counts as unknown, not as empty). A keep-alive every
+  30 minutes refreshes them for an account that is not used.
+- When every account that suits the request is busy, the request waits in the pool's line (`.pool-line.json`,
+  first come first served) and takes the first account that becomes free. A request does not get stuck behind a
+  long question on one account while another is idle. After an hour in the line it queues on the account with the
+  shortest queue. Inside one server, requests also take their turns in the order they came.
 - When the account it picked hits its limit, turns out signed out or does not answer, the next one gets the request.
   A refusal or another failure is the answer (Gemini's trouble is the same on every account).
 - When no account can draw, the answer says why for each (`no account can draw now: ...`), with `limit: true` when

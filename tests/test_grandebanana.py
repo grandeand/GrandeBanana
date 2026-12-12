@@ -732,6 +732,62 @@ class AskTests(Base):
         self.assertEqual(gb._read_json(gb.STATUS_FILE, {})["session"]["state"], "signed-in")
         self.assertEqual(self.lines("log.jsonl")[-1]["kind"], "ask")
 
+    def test_the_accounts_credits_from_its_last_request_are_in_the_status(self):
+        self.write_jar("signed-in-0")
+        self.assertIsNone(gb.status_report(probe=False)["credits"])
+        soon, later = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 3600)), "2099-01-01T00:00:00"
+        facts = {"tier": "ULTRA", "left_5h": 47000, "reset_5h": soon, "left_week": 900000, "reset_week": later,
+                 "models": ["gemini-karbon"]}
+        self.plan(ask=[{"ok": True, "text": "4", "facts": facts}])
+        result = gb.ask("2+2?", "karbon")
+        self.assertNotIn("facts", result)
+        credits = gb.status_report(probe=False)["credits"]
+        self.assertEqual({k: credits[k] for k in ("tier", "left", "left_week", "models")},
+                         {"tier": "ULTRA", "left": 47000, "left_week": 900000, "models": ["gemini-karbon"]})
+        facts["reset_5h"] = "2000-01-01T00:00:00"  # the 5-hour window has been reset since: only the week is known
+        gb.remember(credits=facts)
+        self.assertEqual(gb.status_report(probe=False)["credits"]["left"], 900000)
+        facts["reset_week"] = "2000-01-01T00:00:00"
+        gb.remember(credits=facts)
+        self.assertIsNone(gb.status_report(probe=False)["credits"]["left"])  # unknown, not empty
+
+    def test_requests_take_their_turns_in_the_order_they_came(self):
+        order = []
+
+        def one(n):
+            with gb._turn(lambda: False) as turn:
+                self.assertTrue(turn)
+                order.append(n)
+
+        threads = []
+        with gb._turn() as turn:
+            self.assertTrue(turn)
+            for n in range(5):
+                threads.append(threading.Thread(target=one, args=(n,)))
+                threads[-1].start()
+                self.assertTrue(wait_until(lambda: len(gb.LINE) == n + 1))
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(order, [0, 1, 2, 3, 4])
+
+    def test_a_request_called_off_while_it_waits_leaves_the_line(self):
+        gone = threading.Event()
+        answers = []
+
+        def one():
+            with gb._turn(gone.is_set) as turn:
+                answers.append(turn)
+
+        with gb._turn():
+            thread = threading.Thread(target=one)
+            thread.start()
+            self.assertTrue(wait_until(lambda: len(gb.LINE) == 1))
+            gone.set()
+            thread.join(5)
+        self.assertEqual((answers, gb.LINE), ([False], []))
+        with gb._turn() as turn:
+            self.assertTrue(turn)
+
     def test_the_image_limit_does_not_stop_a_question(self):
         self.write_jar("signed-in-0")
         gb._write_json(gb.LIMIT_FILE, {"until": time.time() + 600})

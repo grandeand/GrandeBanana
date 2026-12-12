@@ -30,7 +30,7 @@ class FakeInstance:
         self.name, self.port, self.chrome_port = name, free_port(), free_port()
         self.status = {"ok": True, "busy": False, "limited": False, "account": name, "queue": 0,
                        "usage": {"pictures_5h": 0}, "summary": "ready", "ready": True, **status}
-        self.answers, self.draws, self.delay = [], [], 0
+        self.answers, self.draws, self.delay, self.paths = [], [], 0, []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -47,8 +47,11 @@ class FakeInstance:
             def do_POST(self):  # noqa: N802
                 request = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
                 fake.draws.append(request)
+                fake.paths.append(self.path)
                 time.sleep(fake.delay)
-                self._send(fake.answers.pop(0) if fake.answers else {"ok": True, "path": f"/pictures/{fake.name}.jpg"})
+                default = ({"ok": True, "text": f"an answer from {fake.name}", "model": "gemini-karbon"} if self.path == "/ask"
+                           else {"ok": True, "path": f"/pictures/{fake.name}.jpg"})
+                self._send(fake.answers.pop(0) if fake.answers else default)
 
             def log_message(self, *args):
                 pass
@@ -243,6 +246,41 @@ class DispatchTests(PoolBase):
             code, answer = self.draw()
             self.assertEqual((code, answer["ok"], answer["account"]), (0, True, "b"), flag)
         self.assertEqual((len(self.a.draws), len(self.b.draws)), (2, 2))
+
+    def ask(self, *argv):
+        return self.cli(gb.ask_client, "2+2?", *argv)
+
+    def test_a_question_goes_to_an_idle_account_with_karbon_by_default(self):
+        self.a.status.update(busy=True, queue=1)
+        code, answer = self.ask()
+        self.assertEqual((code, answer), (0, {"ok": True, "text": "an answer from b", "model": "gemini-karbon", "account": "b"}))
+        self.assertEqual((self.b.paths, self.b.draws[0]["model"]), (["/ask"], "karbon"))
+
+    def test_a_resting_image_limit_does_not_keep_a_question_out(self):
+        self.a.status.update(limited=True, limit={"until": "2026-12-12 23:00:00"})
+        self.assertEqual(self.ask("--model", "neon")[1]["account"], "a")
+        self.assertEqual(self.a.draws[0]["model"], "neon")
+
+    def test_a_question_limit_or_a_model_the_account_lacks_goes_to_the_next_account(self):
+        for flag in ("limit", "bad_model"):
+            self.a.answers = [{"ok": False, flag: True, "why": f"{flag} on a"}]
+            self.assertEqual(self.ask()[1]["account"], "b", flag)
+        self.a.answers = [{"ok": False, "bad_model": True, "why": "Unknown model name"}]
+        code, answer = self.ask("--model", "gpt", "--account", "a")
+        self.assertEqual((code, answer["bad_model"], answer["account"]), (1, True, "a"))
+
+    def test_a_model_no_account_has_is_said_as_such(self):
+        self.a.answers = [{"ok": False, "bad_model": True, "why": "Unknown model name: 'gpt'"}]
+        self.b.answers = [{"ok": False, "bad_model": True, "why": "Unknown model name: 'gpt'"}]
+        code, answer = self.ask("--model", "gpt")
+        self.assertEqual((code, answer["ok"], answer.get("bad_model")), (1, False, True))
+        self.assertIn("no account can answer now", answer["why"])
+
+    def test_plain_prints_only_the_text(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = gb.ask_client(["2+2?", "--plain", "--hesap", "b"])
+        self.assertEqual((code, out.getvalue()), (0, "an answer from b\n"))
 
     def test_a_refusal_or_another_failure_is_the_answer(self):
         for failure in ({"ok": False, "refused": True, "why": "refused"}, {"ok": False, "why": "library: x; page: y"}):

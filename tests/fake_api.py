@@ -5,7 +5,7 @@ The session it reports follows the jar, as the real one does: no __Secure-1PSID 
 starting with "guest" means a guest session (UNAUTHENTICATED), anything else is signed in (AVAILABLE). The cookie
 values are made up by the tests; nothing here is a real cookie.
 
-FAKE_API_PLAN  a JSON file {"draw": [answer, ...], "check": [...], "probe": [...]}: each call takes the first answer
+FAKE_API_PLAN  a JSON file {"draw": [answer, ...], "ask": [...], "check": [...], "probe": [...]}: each call takes the first answer
                of its kind (the file is rewritten without it); an empty or missing list falls back to the jar rule.
                An answer may carry "sleep" (seconds before answering) and, for a draw, "picture": false.
 FAKE_API_LOG   a file that gets one JSON line per call: {"mode", "profile", "psid"} (psid: the made-up value), and
@@ -65,13 +65,14 @@ def main():
         mode = "probe" if "--probe" in argv else "check"
         profile = argv[argv.index(f"--{mode}") + 1]
     else:
-        mode, profile = "draw", argv[argv.index("--profile") + 1]
+        mode, profile = ("ask" if "--ask" in argv else "draw"), argv[argv.index("--profile") + 1]
     note = os.environ.get("FAKE_API_LOG")
     if note:
         with open(note, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"mode": mode, "profile": profile, "psid": jar(profile).get("__Secure-1PSID"),
                                      **({"hang_tries": argv[argv.index("--hang-tries") + 1]} if "--hang-tries" in argv else {}),
                                      **({"tries": argv[argv.index("--tries") + 1]} if "--tries" in argv else {}),
+                                     **({"model": argv[argv.index("--model") + 1]} if "--model" in argv else {}),
                                      **({"attempt_seconds": argv[argv.index("--attempt-seconds") + 1]}
                                         if "--attempt-seconds" in argv else {})}) + "\n")
     answer = planned(mode) or by_jar(mode, profile)
@@ -81,6 +82,9 @@ def main():
         with open(out, "wb") as handle:
             handle.write(JPEG)
         answer = {"full": True, "tries": 1, "log": ["ok"], **answer}
+    if mode == "ask" and answer.get("ok"):
+        model = argv[argv.index("--model") + 1] if "--model" in argv else ""
+        answer = {"text": f"an answer from {profile}", "model": model or "default", "tries": 1, "log": ["ok"], **answer}
     print(json.dumps(answer), flush=True)
 
 

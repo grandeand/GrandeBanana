@@ -718,6 +718,48 @@ NOTICE = {"ok": False, "transient": True, "why": "Sorry, something went wrong. P
 HANG = {"ok": False, "broken": True, "why": "generate: no answer in 75 s", "tries": 2}
 
 
+class AskTests(Base):
+    """A question answered in text (12 Dec 2026): through the library only, in the drawings' queue."""
+
+    def test_answers_with_the_model_and_counts_no_picture(self):
+        self.write_jar("signed-in-0")
+        result = gb.ask("2+2?", "karbon", label="test")
+        self.assertEqual(result, {"ok": True, "text": "an answer from acct", "model": "karbon", "tries": 1})
+        (call,) = self.api_calls("ask")
+        self.assertEqual(call["model"], "karbon")
+        self.assertEqual(self.api_calls("draw"), [])
+        self.assertEqual(gb.usage()["requests"], 0)
+        self.assertEqual(gb._read_json(gb.STATUS_FILE, {})["session"]["state"], "signed-in")
+        self.assertEqual(self.lines("log.jsonl")[-1]["kind"], "ask")
+
+    def test_the_image_limit_does_not_stop_a_question(self):
+        self.write_jar("signed-in-0")
+        gb._write_json(gb.LIMIT_FILE, {"until": time.time() + 600})
+        self.assertTrue(gb.ask("2+2?", "karbon")["ok"])
+
+    def test_a_guest_session_gets_fresh_cookies_and_answers(self):
+        self.write_jar("guest-0")
+        result = gb.ask("2+2?", "karbon")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.jar_psid(), "signed-in-1")
+        self.assertEqual(len(self.api_calls("ask")), 2)
+
+    def test_still_a_guest_after_fresh_cookies_is_a_sign_in_problem(self):
+        self.write_jar("guest-0")
+        self.chrome_cookies("guest-1")
+        result = gb.ask("2+2?", "karbon")
+        self.assertTrue(result["login"], result)
+        self.assertEqual(self.notices(), ["login"])
+
+    def test_an_unknown_model_or_a_limit_is_passed_on(self):
+        self.write_jar("signed-in-0")
+        self.plan(ask=[{"ok": False, "bad_model": True, "why": "Unknown model name: 'gpt'"},
+                       {"ok": False, "limit": True, "why": "limit: quota"}])
+        self.assertEqual(gb.ask("2+2?", "gpt"), {"ok": False, "bad_model": True, "why": "Unknown model name: 'gpt'"})
+        self.assertEqual(gb.ask("2+2?", "karbon"), {"ok": False, "limit": True, "why": "limit: quota"})
+        self.assertFalse(gb.limited())  # a question's limit is not the picture rest
+
+
 class PageDrawTests(Base):
     def draw(self, **kwargs):
         return gb.draw("a red fox", out=self.path("out", "fox.jpg"), label="test", **kwargs)

@@ -1213,10 +1213,22 @@ def _draw_api(text, out, files, started, page_next=False, cancel=None, quick=Fal
     (result with the script's flags, the script's last answer). With page_next the first attempt that hangs ends
     the library's turn: the page draws the request sooner than a second hang would end. `quick` (8 Dec 2026, an
     "auto" request right after library failures, see SPELLS): one attempt of QUICK_SECONDS, then the page."""
+    def call(left, prompt_file):
+        return _api(["--profile", ACCOUNT, "--prompt-file", prompt_file, "--out", out, "--tries", str(1 if quick else TRIES),
+                     "--budget", str(int(left))] + (["--hang-tries", "1"] if page_next else [])
+                    + (["--attempt-seconds", str(QUICK_SECONDS)] if quick and not files else [])
+                    + [arg for f in files for arg in ("--file", f)], left + 30, cancel)
+
+    return _library(call, text, started, BUDGET, cancel, "draw")
+
+
+def _library(call, text, started, budget, cancel=None, source="draw"):
+    """A request through the library (call(left, prompt_file) runs gemini_web_api.py), with fresh cookies from Chrome
+    once when it asks for them. (result with the script's flags, the script's last answer)."""
     jar = os.path.join(JAR_DIR, ACCOUNT, "cookies.json")
     result, exported, answer = {"ok": False, "why": "not tried"}, False, {}
     for _ in range(2):
-        left = started + BUDGET - time.time()
+        left = started + budget - time.time()
         if left < 20:
             result = {"ok": False, "why": "no time left"}
             break
@@ -1233,10 +1245,7 @@ def _draw_api(text, out, files, started, page_next=False, cancel=None, quick=Fal
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         try:
-            result = _api(["--profile", ACCOUNT, "--prompt-file", prompt_file, "--out", out, "--tries", str(1 if quick else TRIES),
-                           "--budget", str(int(left))] + (["--hang-tries", "1"] if page_next else [])
-                          + (["--attempt-seconds", str(QUICK_SECONDS)] if quick and not files else [])
-                          + [arg for f in files for arg in ("--file", f)], left + 30, cancel)
+            result = call(left, prompt_file)
         finally:
             os.remove(prompt_file)
         answer = result
@@ -1248,7 +1257,7 @@ def _draw_api(text, out, files, started, page_next=False, cancel=None, quick=Fal
                 continue  # asked once more with the fresh cookies
             result = {"ok": False, "why": copied["why"], **({"login": True} if copied["kind"] == "login" else {})}
             notify(copied["kind"], copied["why"])
-        elif result.get("need_cookies") and session_from(result, "draw")["state"] == "error":
+        elif result.get("need_cookies") and session_from(result, source)["state"] == "error":
             # the library cannot even sign in with cookies fresh from Chrome: the page may still draw
             result = {"ok": False, "broken": True, "why": f"the sign-in failed after a fresh copy from Chrome: {result.get('why')}"}
             notify("error", result["why"])
@@ -1419,6 +1428,42 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto", cancel=N
         log(label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds, via=used,
             **({"library": library_why[:160]} if library_why else {}), **({"cancelled": True} if result.get("cancelled") else {}),
             path=result.get("path", ""), full=result.get("full"), refs=len(files), prompt=prompt[:120])
+        return result
+
+
+ASK_TRIES = 3  # the library's attempts at one question
+ASK_BUDGET = 330  # seconds for them (one attempt is cut off after 150: a thinking model answers slower than a drawing)
+
+
+def ask(prompt, model="", label="", cancel=None):
+    """A question to a model of this account, answered in text (12 Dec 2026): {"ok": True, "text", "model"} or
+    {"ok": False, "why", ...}. In the same queue as the drawings (one Gemini request of the account at a time), through
+    the library only, in a fresh temporary chat. The image limit does not stop a question: it is the picture quota."""
+    with _turn(cancel) as turn:
+        started = time.time()
+        if not turn or (cancel is not None and cancel()):
+            log(kind="ask", label=label, ok=False, why=f"{CANCELLED_WHY} before its turn", seconds=0, cancelled=True)
+            return {"ok": False, "cancelled": True, "why": f"{CANCELLED_WHY} before its turn"}
+        waiting = awaiting_login()
+        if waiting:
+            log(kind="ask", label=label, ok=False, why=waiting, seconds=0)
+            return {"ok": False, "login": True, "why": waiting}
+
+        def call(left, prompt_file):
+            return _api(["--ask", "--profile", ACCOUNT, "--prompt-file", prompt_file, "--model", str(model or ""),
+                         "--tries", str(ASK_TRIES), "--budget", str(int(left))], left + 30, cancel)
+
+        result, answer = _library(call, prompt, started, ASK_BUDGET, cancel, "ask")
+        if result.get("ok"):
+            result = {"ok": True, "text": result.get("text", ""), "model": result.get("model", ""), "tries": result.get("tries")}
+        else:
+            result = {k: v for k, v in result.items() if k in ("ok", "why", "limit", "login", "tries", "cancelled", "bad_model")}
+        seconds = round(time.time() - started, 1)
+        if answer.get("ok") or answer.get("need_cookies"):
+            remember(session=session_from(answer, "ask"))
+        log(kind="ask", label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds,
+            model=result.get("model") or str(model or ""), **({"cancelled": True} if result.get("cancelled") else {}),
+            prompt=prompt[:120])
         return result
 
 
@@ -1807,9 +1852,9 @@ def _claims(add=None, drop=None):
     return claims
 
 
-def _post(port, body):
-    """(answer, exit code) of one draw request to the server on port: 0 drawn, 1 not drawn, 2 no answer."""
-    request = urllib.request.Request(f"http://127.0.0.1:{port}/draw", data=body, headers={"Content-Type": "application/json"})
+def _post(port, body, path="/draw"):
+    """(answer, exit code) of one draw (or /ask) request to the server on port: 0 drawn, 1 not drawn, 2 no answer."""
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers={"Content-Type": "application/json"})
     try:
         result = json.loads(urllib.request.urlopen(request, timeout=900).read())
     except urllib.error.HTTPError as exc:  # the server refused the request (an empty prompt): its answer says why
@@ -1823,16 +1868,17 @@ def _post(port, body):
     return result, 0 if result.get("ok") else 1
 
 
-def _load(item):
+def _load(item, pictures=True):
     """What the dispatcher needs of one instance, from its fast status report (no session check):
-    {"out": why it cannot take a picture now, or None; "queue"; "recent"; and "limit" / "login" / "down"}."""
+    {"out": why it cannot take a picture now, or None; "queue"; "recent"; and "limit" / "login" / "down"}.
+    pictures=False (a question): the image limit's rest does not keep the account out."""
     try:
         report = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{item['port']}/status?fast=1", timeout=20).read())
     except Exception as exc:  # noqa: BLE001
         return {"out": f"the server does not answer ({str(exc)[:80]})", "down": True}
     if not isinstance(report, dict) or not report.get("ok"):
         return {"out": "the server does not answer", "down": True}
-    if report.get("limited"):
+    if report.get("limited") and pictures:
         until = (report.get("limit") or {}).get("until")
         return {"out": "image limit reached, resting" + (f" until {until}" if until else ""), "limit": True}
     if report.get("awaiting_login") or report.get("signed_out"):
@@ -1842,7 +1888,7 @@ def _load(item):
             "recent": int((report.get("usage") or {}).get("pictures_5h") or 0)}
 
 
-def dispatch(pool, body):
+def dispatch(pool, body, path="/draw"):
     """Draw with an idle account of the pool; (answer naming its "account", exit code). The pick: an account that
     answers, is not resting after its limit and is signed in; the one with the fewest requests running (its own
     queue, or the claims of other command lines on it), then the fewest pictures in the last five hours, then the
@@ -1853,7 +1899,7 @@ def dispatch(pool, body):
         with _pool_lock():
             left = [i for i in pool if i["name"] not in tried]
             with ThreadPoolExecutor(max_workers=max(1, len(left))) as workers:
-                loads = list(workers.map(_load, left))
+                loads = list(workers.map(lambda i: _load(i, path == "/draw"), left))
             claims, choices = _claims(), []
             for index, (item, load) in enumerate(zip(left, loads)):
                 if load["out"]:
@@ -1866,21 +1912,26 @@ def dispatch(pool, body):
             item = min(choices, key=lambda choice: choice[:3])[3]
             _claims(add=item["name"])
         try:
-            result, code = _post(item["port"], body)
+            result, code = _post(item["port"], body, path)
         finally:
             with _pool_lock():
                 _claims(drop=item["name"])
         result = {**result, "account": item["name"]}
-        if code == 0 or not (code == 2 or result.get("limit") or result.get("login")):
+        # 12 Dec 2026: the accounts do not offer the same models (one account had no Karbon while another did),
+        # so a question for a model one account lacks goes to the next account too
+        other_model = path != "/draw" and result.get("bad_model")
+        if code == 0 or not (code == 2 or result.get("limit") or result.get("login") or other_model):
             return result, code
         tried.add(item["name"])
         outs[item["name"]] = {"out": str(result.get("why") or "not drawn"), "limit": bool(result.get("limit")),
-                              "login": bool(result.get("login")), "down": code == 2}
+                              "login": bool(result.get("login")), "down": code == 2, "bad_model": bool(other_model)}
         last = result
     reasons = "; ".join(f"{name}: {out['out']}" for name, out in outs.items())
-    answer = {"ok": False, "why": f"no account can draw now: {reasons}"}
+    answer = {"ok": False, "why": f"no account can {'draw' if path == '/draw' else 'answer'} now: {reasons}"}
     if any(o.get("limit") for o in outs.values()) and all(o.get("limit") or o.get("login") for o in outs.values()):
         answer["limit"] = True  # the ones still signed in all rest: later, not elsewhere
+    if any(o.get("bad_model") for o in outs.values()) and not answer.get("limit"):
+        answer["bad_model"] = True  # no account that answered has the model
     if last:
         answer["account"] = last["account"]
     return answer, 2 if outs and all(o.get("down") for o in outs.values()) else 1
@@ -1974,7 +2025,7 @@ class Handler(BaseHTTPRequestHandler):
         refused = self._foreign()
         if refused:
             return self._send(403, {"ok": False, "why": refused})
-        if self.path not in ("/draw", "/ciz", "/cancel", "/iptal"):  # /ciz, /iptal: the Turkish names
+        if self.path not in ("/draw", "/ciz", "/ask", "/sor", "/cancel", "/iptal"):  # /ciz, /sor, /iptal: the Turkish names
             return self._send(404, {"ok": False})
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             return self._send(415, {"ok": False, "why": "send the request as application/json"})  # a page's form cannot
@@ -2002,8 +2053,11 @@ class Handler(BaseHTTPRequestHandler):
         with QUEUE_LOCK:
             QUEUE[0] += 1
         try:
-            answer = draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
-                          data.get("via") or "auto", cancel)
+            if self.path in ("/ask", "/sor"):
+                answer = ask(prompt, str(data.get("model") or ""), str(data.get("label") or ""), cancel)
+            else:
+                answer = draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
+                              data.get("via") or "auto", cancel)
         finally:
             with QUEUE_LOCK:
                 QUEUE[0] -= 1
@@ -2119,6 +2173,43 @@ def client(argv):
     return code
 
 
+def ask_client(argv):
+    """grandebanana ask "<question>" [--model karbon] [--account NAME] [--label X] [--plain] (12 Dec 2026)."""
+    parser = argparse.ArgumentParser(prog="grandebanana ask")
+    parser.add_argument("prompt", nargs="?", help="the question; read from stdin when left out")
+    parser.add_argument("--model", default="karbon",
+                        help="karbon (default; also: carbon), neon, gemini-4-hydrogen (hydrogen), otomatik (auto), "
+                             "or any name, alias or id of the account's models")
+    parser.add_argument("--label", "--etiket", dest="label", default="", help="a short name for the log (project)")
+    parser.add_argument("--account", "--hesap", dest="account",
+                        help="ask this account of the pool only (default: an idle one)")
+    parser.add_argument("--plain", "--duz", dest="plain", action="store_true",
+                        help="print only the answer's text (the reason on stderr when there is none)")
+    args = parser.parse_args(argv)
+    prompt = args.prompt if args.prompt is not None else sys.stdin.read()
+    body = json.dumps({"prompt": prompt, "model": args.model, "label": args.label}).encode()
+    try:
+        pool, chosen = pool_for(args.account)
+    except SystemExit as exc:
+        result, code = {"ok": False, "why": str(exc).removeprefix("grandebanana: ")}, 1
+    else:
+        if chosen:
+            result, code = _post(chosen["port"], body, "/ask")
+            result = {**result, "account": chosen["name"]}
+        elif pool:
+            result, code = dispatch(pool, body, "/ask")
+        else:
+            result, code = _post(PORT, body, "/ask")
+    if args.plain:
+        if result.get("ok"):
+            print(result.get("text", ""))
+        else:
+            print(f"grandebanana: {result.get('why') or 'no answer'}", file=sys.stderr)
+    else:
+        print(json.dumps(result, ensure_ascii=False))
+    return code
+
+
 def login(argv=None):
     """Open the account's Chrome profile in a window to sign in to gemini.google.com once (or again); wait until that
     Chrome is quit, then say which Google account the profile is signed in to."""
@@ -2178,9 +2269,10 @@ def login(argv=None):
 
 USAGE = ('usage: grandebanana draw "<prompt>" [--ref picture.jpg] [--out file.jpg] [--ratio 9:16] [--label project]\n'
          "                         [--via auto|api|chrome] [--account name]\n"
+         '       grandebanana ask "<question>" [--model karbon] [--account name] [--label project] [--plain]\n'
          "       grandebanana status [--fast | --check] [--account name]\n"
          "       grandebanana login [--account name] [--no-wait] | grandebanana serve\n"
-         "       (Turkish aliases: ciz, durum, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla, --hesap)")
+         "       (Turkish aliases: ciz, sor, durum, --duz, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla, --hesap)")
 
 
 def main():
@@ -2189,6 +2281,8 @@ def main():
         return serve()
     if command in ("draw", "ciz"):
         return client(sys.argv[2:])
+    if command in ("ask", "sor"):
+        return ask_client(sys.argv[2:])
     if command == "login":
         return login(sys.argv[2:])
     if command in ("status", "durum"):

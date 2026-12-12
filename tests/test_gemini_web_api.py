@@ -65,6 +65,8 @@ class FakeLibrary:
         self.rotate_result, self.rotate_error = "signed-in-ts-rotated", None
         self.session = []  # what client._live_client.cookies.jar holds after init
         self.clients, self.rotations, self.prompts, self.files = [], [], [], []
+        self.models = []  # the model each generate_content was asked for (None: the account's default)
+        self.registry = {"karbon": "gemini-karbon", "neon": "gemini-neon"}  # what _resolve_model_by_name knows
         self.cache_seen = []  # the library cache files init found in GEMINI_COOKIE_PATH
 
     def modules(self):
@@ -86,9 +88,12 @@ class FakeLibrary:
                 self.account_status = types.SimpleNamespace(name=lib.status)
                 self._live_client = types.SimpleNamespace(cookies=types.SimpleNamespace(jar=list(lib.session)))
 
-            async def generate_content(self, prompt, files=None, temporary=False):
+            async def generate_content(self, prompt, files=None, temporary=False, model=None):
                 lib.prompts.append((prompt, temporary))
                 lib.files.append(files)
+                lib.models.append(model)
+                if model is not None and model not in lib.registry:
+                    raise ValueError(f"Unknown model name: '{model}'. Available registered models: gemini-karbon")
                 step = lib.answers.pop(0) if lib.answers else lib.generate_error
                 if isinstance(step, (int, float)):
                     await asyncio.sleep(step)
@@ -96,6 +101,9 @@ class FakeLibrary:
                 if isinstance(step, BaseException):
                     raise step
                 return types.SimpleNamespace(text=step[0], images=step[1])
+
+            def _resolve_model_by_name(self, name):
+                return types.SimpleNamespace(model_name=lib.registry[name])
 
             async def close(self):
                 """Like the library: a session that signed in leaves its cookies in the cache folder."""
@@ -563,6 +571,92 @@ class ClientTests(Case):
         self.assertEqual(jar.calls, [(c["name"], c["value"], c["domain"], c["path"]) for c in cookies])
 
 
+class AskTests(Case):
+    """A question answered in text (12 Dec 2026): same sign-in and jar rules as a drawing, a chosen model."""
+    NOTICE = "Sorry, something went wrong. Please try your request again."
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(api, "PAUSES", (0, 0, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ask(self, model="karbon", tries=3, budget=120):
+        return asyncio.run(api.ask("acct", "2+2?", model, tries=tries, budget=budget))
+
+    def test_answers_with_the_model_asked_for_in_a_temporary_chat(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("4", [])]
+        result = self.ask()
+        self.assert_has(result, ok=True, text="4", model="gemini-karbon", tries=1)
+        self.assertEqual((self.lib.prompts, self.lib.models), ([("2+2?", True)], ["karbon"]))
+        self.assertTrue(self.client().closed)
+
+    def test_english_and_long_model_names_are_the_accounts_own(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        for name in ("carbon", "Gemini-4-Carbon", "4 karbon"):
+            self.lib.answers = [("4", [])]
+            self.assert_has(self.ask(name), ok=True, model="gemini-karbon")
+        self.assertEqual(self.lib.models, ["karbon"] * 3)
+
+    def test_no_model_or_default_leaves_the_pick_to_the_account(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        for name in ("", "default"):
+            self.lib.answers = [("4", [])]
+            self.assert_has(self.ask(name), ok=True, model="default")
+        self.assertEqual(self.lib.models, [None, None])
+
+    def test_an_unknown_model_is_said_at_once_and_not_asked_again(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        result = self.ask("gpt")
+        self.assert_has(result, ok=False, bad_model=True, tries=1)
+        self.assertIn("gemini-karbon", result["why"])
+
+    def test_the_error_notice_or_nothing_is_asked_again(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [(self.NOTICE, []), ("", []), ("4", [])]
+        self.assert_has(self.ask(), ok=True, text="4", tries=3)
+        self.assertEqual(len(self.lib.clients), 3)
+
+    def test_a_long_answer_is_an_answer_whatever_words_it_uses(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        text = "Your daily limit and quota: try again tomorrow if something went wrong. " * 10
+        self.lib.answers = [(text, [])]
+        self.assert_has(self.ask(), ok=True, text=text.strip())
+
+    def test_a_short_limit_notice_or_the_limit_error_ends_at_once(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("You've reached your daily limit for this model.", [])]
+        self.assert_has(self.ask(), ok=False, limit=True, tries=1)
+        self.lib.generate_error = UsageLimitExceededError("quota")
+        self.assert_has(self.ask(), ok=False, limit=True, tries=1)
+
+    def test_a_hang_is_cut_off_and_asked_again(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [30, ("4", [])]
+        with mock.patch.object(api, "ASK_SECONDS", 0.3):
+            result = self.ask()
+        self.assert_has(result, ok=True, text="4", tries=2, log=["hang", "ok"])
+
+    def test_a_guest_session_needs_cookies_and_never_replaces_the_jar(self):
+        before = self.write_jar(SIGNED_IN)
+        self.lib.status, self.lib.session = "UNAUTHENTICATED", GUEST_SESSION
+        self.assert_has(self.ask(), ok=False, need_cookies=True, status="UNAUTHENTICATED")
+        self.assert_jar_kept(before)
+        self.assertEqual(self.lib.prompts, [])
+
+    def test_no_jar(self):
+        self.assert_has(self.ask(), ok=False, need_cookies=True, status="NO_COOKIES")
+        self.assertEqual(self.lib.clients, [])
+
+    def test_a_signed_in_session_saves_the_merged_jar(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.session = [cookie("__Secure-1PSIDTS", "signed-in-ts-2")]
+        self.lib.answers = [("4", [])]
+        self.ask()
+        self.assertEqual({c["name"]: c["value"] for c in self.stored()["cookies"]}["__Secure-1PSIDTS"], "signed-in-ts-2")
+
+
 class MainTests(Case):
     def run_main(self, *argv):
         out = io.StringIO()
@@ -576,6 +670,16 @@ class MainTests(Case):
         self.assertEqual(len(lines), 1, lines)
         self.assertEqual(json.loads(lines[0]), {"ok": True, "status": "AVAILABLE"})
         self.assert_jar_kept(before)
+
+    def test_ask_prints_one_json_line(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("dört", [])]
+        prompt = os.path.join(self.dir, "q.txt")
+        with open(prompt, "w", encoding="utf-8") as handle:
+            handle.write("2+2?")
+        lines = self.run_main("--ask", "--profile", "acct", "--prompt-file", prompt, "--model", "carbon")
+        self.assertEqual(len(lines), 1, lines)
+        self.assert_has(json.loads(lines[0]), ok=True, text="dört", model="gemini-karbon")
 
     def test_probe_without_jar_prints_one_json_line(self):
         lines = self.run_main("--probe", "acct")

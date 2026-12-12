@@ -4,7 +4,8 @@ Called by grandebanana.py as a subprocess, one picture per call; prints one JSON
   {"ok": true, "full": bool} | {"ok": false, "why": ..., "limit": bool, "refused": bool, "transient": bool,
                                 "need_cookies": bool, "broken": bool, "status": <account status>}
 Modes: --profile/--prompt-file/--out (draw), --check <account> (keep-alive: sign in, rotate, write the jar back) and
---probe <account> (a read-only session check for `grandebanana status`).
+--probe <account> (a read-only session check for `grandebanana status`) and --ask with --profile/--prompt-file/--model
+(a question answered in text: {"ok": true, "text": ..., "model": ...}; see "questions" below).
 "status" is the library's account status after sign-in (AVAILABLE, UNAUTHENTICATED for a guest session, ...) or one
 of NO_COOKIES, AUTH_ERROR and INIT_ERROR, so a session that signed out can be told from a check that could not run.
 Runs in the repo's .venv. Tested with Python 3.13.
@@ -235,35 +236,58 @@ def answer_kind(text):
     return "refused"
 
 
+async def sign_in(client, rotated, left):
+    """Sign the client in and rotate __Secure-1PSIDTS when it is due. (failure with "note", or None; rotated)."""
+    from gemini_webapi.exceptions import AuthError
+    from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
+
+    try:
+        await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), min(90, max(left - 5, 10)))
+    except asyncio.TimeoutError:  # slow is not signed out: no fresh cookies (that would open the profile's Chrome)
+        return {"ok": False, "broken": True, "status": "INIT_ERROR", "why": "init: no answer in time", "note": "init hang"}, rotated
+    except AuthError as exc:
+        return {"ok": False, "need_cookies": True, "status": "AUTH_ERROR", "why": f"sign-in refused: {str(exc)[:120]}", "note": "auth"}, rotated
+    except Exception as exc:  # noqa: BLE001 - a 400 hang, a changed page: fresh cookies once, then the browser
+        return {"ok": False, "need_cookies": True, "broken": True, "status": "INIT_ERROR",
+                "why": f"init: {type(exc).__name__} {str(exc)[:120]}", "note": "init error"}, rotated
+    status = getattr(client.account_status, "name", str(client.account_status))
+    if status != "AVAILABLE":
+        return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})", "note": "guest"}, rotated
+    if time.time() - rotated > ROTATE_EVERY:
+        try:
+            if await asyncio.wait_for(rotate_1psidts(client._live_client), 10):
+                rotated = time.time()
+        except Exception:  # noqa: BLE001 - the request still works with the cookies it has
+            pass
+    return None, rotated
+
+
+async def sign_out(profile, client, cookies, rotated, signed_in):
+    """After an attempt: write back the cookies of a session that signed in (never a guest's) and close the client."""
+    if signed_in:  # a guest session's cookies would overwrite the signed-in ones
+        try:
+            save_jar(profile, merged(cookies, client._live_client.cookies.jar if client._live_client else []), rotated)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        await asyncio.wait_for(client.close(), 20)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def attempt(profile, prompt, out, files, left):
     """One try: a fresh sign-in, a fresh temporary chat, the answer within the attempt's own time limit.
     Returns the result with "note" (a short word for the log of tries)."""
-    from gemini_webapi.exceptions import AuthError, TemporarilyBlockedError, UsageLimitExceededError
-    from gemini_webapi.utils.rotate_1psidts import rotate_1psidts
+    from gemini_webapi.exceptions import TemporarilyBlockedError, UsageLimitExceededError
 
     cookies, rotated = load_jar(profile)
     client = new_client(cookies)
     signed_in = False
     try:
-        try:
-            await asyncio.wait_for(client.init(timeout=60, auto_close=False, auto_refresh=False, verbose=False), min(90, max(left - 5, 10)))
-        except asyncio.TimeoutError:  # slow is not signed out: no fresh cookies (that would open the profile's Chrome)
-            return {"ok": False, "broken": True, "status": "INIT_ERROR", "why": "init: no answer in time", "note": "init hang"}
-        except AuthError as exc:
-            return {"ok": False, "need_cookies": True, "status": "AUTH_ERROR", "why": f"sign-in refused: {str(exc)[:120]}", "note": "auth"}
-        except Exception as exc:  # noqa: BLE001 - a 400 hang, a changed page: fresh cookies once, then the browser
-            return {"ok": False, "need_cookies": True, "broken": True, "status": "INIT_ERROR",
-                    "why": f"init: {type(exc).__name__} {str(exc)[:120]}", "note": "init error"}
-        status = getattr(client.account_status, "name", str(client.account_status))
-        if status != "AVAILABLE":
-            return {"ok": False, "need_cookies": True, "status": status, "why": f"session is not signed in ({status})", "note": "guest"}
+        failure, rotated = await sign_in(client, rotated, left)
+        if failure:
+            return failure
         signed_in = True
-        if time.time() - rotated > ROTATE_EVERY:
-            try:
-                if await asyncio.wait_for(rotate_1psidts(client._live_client), 10):
-                    rotated = time.time()
-            except Exception:  # noqa: BLE001 - the drawing still works with the cookies it has
-                pass
         limit = min(ATTEMPT_SECONDS_FILES if files else ATTEMPT_SECONDS, max(left - 10, 10))
         try:
             _BLOCKS.clear()
@@ -301,15 +325,7 @@ async def attempt(profile, prompt, out, files, left):
         kind = answer_kind(text)
         return {"ok": False, kind: True, "why": text[:160] or "no picture", "note": text[:40] or "no picture"}
     finally:
-        if signed_in:  # a guest session's cookies would overwrite the signed-in ones
-            try:
-                save_jar(profile, merged(cookies, client._live_client.cookies.jar if client._live_client else []), rotated)
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            await asyncio.wait_for(client.close(), 20)
-        except Exception:  # noqa: BLE001
-            pass
+        await sign_out(profile, client, cookies, rotated, signed_in)
 
 
 async def draw(profile, prompt, out, tries, budget, files=(), hang_tries=None):
@@ -334,6 +350,96 @@ async def draw(profile, prompt, out, tries, budget, files=(), hang_tries=None):
             if result.get("ok") or result.get("limit") or result.get("need_cookies"):
                 break
             if hang_tries is not None and log.count("hang") >= hang_tries:
+                break
+            pause = PAUSES[min(len(log), len(PAUSES)) - 1]
+            if len(log) >= tries or deadline - time.time() < pause + 20:
+                break
+            await asyncio.sleep(pause)
+    return {**result, "tries": len(log), "log": log}
+
+
+# ---------------------------------------------------------------- questions (12 Dec 2026)
+#
+# `--ask`: a question to a chosen model of the account, answered in text, in a fresh temporary chat (nothing stays in
+# the account's history). The same sign-in, rotation and jar rules as a drawing. The account's own model names come
+# from the app (list_models: gemini-otomatik, gemini-4-hydrogen, gemini-neon, gemini-karbon on 12 Dec 2026, with
+# their Turkish display names as aliases); MODEL_ALIASES adds the English spellings people use ("carbon").
+
+ASK_SECONDS = 150  # one attempt's answer; a thinking model takes longer than a drawing
+MODEL_ALIASES = {"carbon": "karbon", "gemini-carbon": "karbon", "gemini-4-carbon": "karbon", "4-carbon": "karbon",
+                 "4 carbon": "karbon", "gemini-4-karbon": "karbon", "4-karbon": "karbon", "4 karbon": "karbon",
+                 "gemini-4-neon": "neon", "4-neon": "neon", "4 neon": "neon", "hydrogen": "gemini-4-hydrogen",
+                 "auto": "otomatik", "default": ""}
+SHORT_NOTICE = 300  # an answer longer than this is an answer, whatever words it uses (a limit notice is short)
+
+
+def model_name(name):
+    """The name to give the library for a model the caller asked for ("" for the account's default)."""
+    name = str(name or "").strip()
+    return MODEL_ALIASES.get(name.lower(), name)
+
+
+async def ask_attempt(profile, prompt, model, left):
+    """One try at a question: a fresh sign-in, a fresh temporary chat, the text answer within ASK_SECONDS."""
+    from gemini_webapi.exceptions import TemporarilyBlockedError, UsageLimitExceededError
+
+    cookies, rotated = load_jar(profile)
+    client = new_client(cookies)
+    signed_in = False
+    try:
+        failure, rotated = await sign_in(client, rotated, left)
+        if failure:
+            return failure
+        signed_in = True
+        kwargs = {"temporary": True}
+        if model:
+            kwargs["model"] = model
+        limit = min(ASK_SECONDS, max(left - 10, 10))
+        try:
+            response = await asyncio.wait_for(client.generate_content(prompt, **kwargs), limit)
+        except ValueError as exc:  # the library's "Unknown model name: ..., Available registered models: ..."
+            return {"ok": False, "bad_model": True, "why": str(exc)[:300], "note": "unknown model"}
+        except UsageLimitExceededError as exc:
+            return {"ok": False, "limit": True, "why": f"limit: {str(exc)[:120]}", "note": "limit"}
+        except TemporarilyBlockedError as exc:
+            return {"ok": False, "limit": True, "why": f"blocked for now: {str(exc)[:120]}", "note": "blocked"}
+        except asyncio.TimeoutError:
+            return {"ok": False, "broken": True, "why": f"generate: no answer in {int(limit)} s", "note": "hang"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "broken": True, "why": f"generate: {type(exc).__name__} {str(exc)[:120]}", "note": "error"}
+        text = (response.text or "").strip()
+        short = len(text) <= SHORT_NOTICE
+        if not text or (short and ERROR_NOTICE.search(text)):
+            return {"ok": False, "transient": True, "why": text[:160] or "empty answer", "note": text[:40] or "empty"}
+        if short and LIMIT.search(text):
+            return {"ok": False, "limit": True, "why": text[:160], "note": "limit"}
+        used = ""
+        with contextlib.suppress(Exception):
+            used = client._resolve_model_by_name(model).model_name if model else ""
+        return {"ok": True, "text": text, "model": used or model or "default", "note": "ok"}
+    finally:
+        await sign_out(profile, client, cookies, rotated, signed_in)
+
+
+async def ask(profile, prompt, model="", tries=3, budget=300):
+    """A question answered in text: {"ok": true, "text", "model", "tries", "log"} or the failure, flagged as a
+    drawing's is (need_cookies, limit, broken, transient), plus bad_model for a model the account does not have."""
+    deadline = time.time() + budget
+    cookies, _ = load_jar(profile)
+    if not any(c["name"] == "__Secure-1PSID" and c["value"] for c in cookies):
+        return {"ok": False, "need_cookies": True, "status": "NO_COOKIES", "why": "no cookies stored"}
+    model = model_name(model)
+    result, log = {"ok": False, "why": "not tried"}, []
+    with library_cache(profile):
+        while len(log) < tries:
+            left = deadline - time.time()
+            if left < 20:
+                if not log:
+                    result = {"ok": False, "why": "no time left"}
+                break
+            result = await ask_attempt(profile, prompt, model, left)
+            log.append(result.pop("note"))
+            if result.get("ok") or result.get("limit") or result.get("need_cookies") or result.get("bad_model"):
                 break
             pause = PAUSES[min(len(log), len(PAUSES)) - 1]
             if len(log) >= tries or deadline - time.time() < pause + 20:
@@ -430,6 +536,26 @@ def main():
             result = asyncio.run(check(profile))
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "need_cookies": True, "status": "INIT_ERROR", "why": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return
+    if "--ask" in sys.argv:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--ask", action="store_true")
+        parser.add_argument("--profile", required=True)
+        parser.add_argument("--prompt-file", required=True)
+        parser.add_argument("--model", default="")
+        parser.add_argument("--tries", type=int, default=3)
+        parser.add_argument("--budget", type=float, default=300)
+        args = parser.parse_args()
+        with open(args.prompt_file, encoding="utf-8") as handle:
+            prompt = handle.read()
+        signal.signal(signal.SIGTERM, _ended)
+        try:
+            result = asyncio.run(ask(args.profile, prompt, args.model, args.tries, args.budget))
+        except KeyboardInterrupt:
+            result = {"ok": False, "cancelled": True, "why": "called off"}
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "broken": True, "why": f"{type(exc).__name__}: {str(exc)[:160]}"}
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return
     parser = argparse.ArgumentParser()

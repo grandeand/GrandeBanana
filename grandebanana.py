@@ -1178,15 +1178,20 @@ def out_problem(out):
 
 
 REF_TYPES = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif")  # what a request may name as an input picture
+# what a question may carry (12 Dec 2026): pictures, videos, sound and documents
+ASK_TYPES = REF_TYPES + (".mp4", ".mov", ".m4v", ".webm", ".mpeg", ".mpg", ".avi", ".3gp",
+                         ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".pdf")
 
 
-def ref_problem(path):
+def ref_problem(path, types=REF_TYPES):
     """Why a file must not be sent to Gemini as an input picture, or None. The path is part of the request and the
-    server uploads what it is told, so: only a picture file, and from inside the state folder only one under out/
-    (never the settings, the cookie jar or the Chrome profile). Symlinks are followed before the path is judged."""
+    server uploads what it is told, so: only a picture file (`types`: for a question also a video, sound or PDF),
+    and from inside the state folder only one under out/ (never the settings, the cookie jar or the Chrome profile).
+    Symlinks are followed before the path is judged."""
     real = os.path.realpath(path)
-    if not all(os.path.splitext(name)[1].lower() in REF_TYPES for name in (path, real)):
-        return f"an input picture must be a {', '.join(REF_TYPES[:-1])} or {REF_TYPES[-1]} file, not {path}"
+    if not all(os.path.splitext(name)[1].lower() in types for name in (path, real)):
+        what = "an input picture" if types is REF_TYPES else "an input file"
+        return f"{what} must be a {', '.join(types[:-1])} or {types[-1]} file, not {path}"
     state, pictures = os.path.realpath(STATE), os.path.realpath(OUT)
     if os.path.commonpath([real, state]) == state and os.path.commonpath([real, pictures]) != pictures:
         return f"inside the state folder an input picture can only come from {OUT}, not from {path}"
@@ -1433,9 +1438,10 @@ def draw(prompt, out=None, aspect=None, label="", files=(), via="auto", cancel=N
 
 ASK_TRIES = 3  # the library's attempts at one question
 ASK_BUDGET = 330  # seconds for them (one attempt is cut off after 150: a thinking model answers slower than a drawing)
+ASK_BUDGET_FILES = 660  # with files (one attempt is cut off after 300: a video is uploaded and watched first)
 
 
-def ask(prompt, model="", label="", cancel=None):
+def ask(prompt, model="", label="", cancel=None, files=()):
     """A question to a model of this account, answered in text (12 Dec 2026): {"ok": True, "text", "model"} or
     {"ok": False, "why", ...}. In the same queue as the drawings (one Gemini request of the account at a time), through
     the library only, in a fresh temporary chat. The image limit does not stop a question: it is the picture quota."""
@@ -1448,12 +1454,21 @@ def ask(prompt, model="", label="", cancel=None):
         if waiting:
             log(kind="ask", label=label, ok=False, why=waiting, seconds=0)
             return {"ok": False, "login": True, "why": waiting}
+        files = [os.path.abspath(os.path.expanduser(str(f))) for f in (files or [])]
+        problem = next((why for why in (ref_problem(f, ASK_TYPES) for f in files) if why), None)
+        if not problem:
+            missing = [f for f in files if not os.path.isfile(f)]
+            problem = f"file not found on the server machine: {missing[0]}" if missing else None
+        if problem:
+            log(kind="ask", label=label, ok=False, why=problem, seconds=0)
+            return {"ok": False, "why": problem}
 
         def call(left, prompt_file):
             return _api(["--ask", "--profile", ACCOUNT, "--prompt-file", prompt_file, "--model", str(model or ""),
-                         "--tries", str(ASK_TRIES), "--budget", str(int(left))], left + 30, cancel)
+                         "--tries", str(ASK_TRIES), "--budget", str(int(left))]
+                        + [arg for f in files for arg in ("--file", f)], left + 30, cancel)
 
-        result, answer = _library(call, prompt, started, ASK_BUDGET, cancel, "ask")
+        result, answer = _library(call, prompt, started, ASK_BUDGET_FILES if files else ASK_BUDGET, cancel, "ask")
         if result.get("ok"):
             result = {"ok": True, "text": result.get("text", ""), "model": result.get("model", ""), "tries": result.get("tries")}
         else:
@@ -1463,7 +1478,7 @@ def ask(prompt, model="", label="", cancel=None):
             remember(session=session_from(answer, "ask"))
         log(kind="ask", label=label, ok=result["ok"], why=result.get("why", ""), seconds=seconds,
             model=result.get("model") or str(model or ""), **({"cancelled": True} if result.get("cancelled") else {}),
-            prompt=prompt[:120])
+            files=len(files), prompt=prompt[:120])
         return result
 
 
@@ -2054,7 +2069,7 @@ class Handler(BaseHTTPRequestHandler):
             QUEUE[0] += 1
         try:
             if self.path in ("/ask", "/sor"):
-                answer = ask(prompt, str(data.get("model") or ""), str(data.get("label") or ""), cancel)
+                answer = ask(prompt, str(data.get("model") or ""), str(data.get("label") or ""), cancel, data.get("files") or [])
             else:
                 answer = draw(prompt, data.get("out"), data.get("aspect"), str(data.get("label") or ""), data.get("files") or [],
                               data.get("via") or "auto", cancel)
@@ -2183,11 +2198,15 @@ def ask_client(argv):
     parser.add_argument("--label", "--etiket", dest="label", default="", help="a short name for the log (project)")
     parser.add_argument("--account", "--hesap", dest="account",
                         help="ask this account of the pool only (default: an idle one)")
+    parser.add_argument("--file", "--ref", "--dosya", "--referans", dest="files", action="append", default=[],
+                        help="a picture, video, sound or PDF to go with the question (a path on the server machine; "
+                             "repeatable); karbon and gemini-4-hydrogen watch and hear videos, neon takes no files")
     parser.add_argument("--plain", "--duz", dest="plain", action="store_true",
                         help="print only the answer's text (the reason on stderr when there is none)")
     args = parser.parse_args(argv)
     prompt = args.prompt if args.prompt is not None else sys.stdin.read()
-    body = json.dumps({"prompt": prompt, "model": args.model, "label": args.label}).encode()
+    body = json.dumps({"prompt": prompt, "model": args.model, "label": args.label,
+                       "files": [os.path.abspath(f) for f in args.files]}).encode()
     try:
         pool, chosen = pool_for(args.account)
     except SystemExit as exc:
@@ -2269,10 +2288,10 @@ def login(argv=None):
 
 USAGE = ('usage: grandebanana draw "<prompt>" [--ref picture.jpg] [--out file.jpg] [--ratio 9:16] [--label project]\n'
          "                         [--via auto|api|chrome] [--account name]\n"
-         '       grandebanana ask "<question>" [--model karbon] [--account name] [--label project] [--plain]\n'
+         '       grandebanana ask "<question>" [--file clip.mp4] [--model karbon] [--account name] [--label project] [--plain]\n'
          "       grandebanana status [--fast | --check] [--account name]\n"
          "       grandebanana login [--account name] [--no-wait] | grandebanana serve\n"
-         "       (Turkish aliases: ciz, sor, durum, --duz, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla, --hesap)")
+         "       (Turkish aliases: ciz, sor, durum, --duz, --dosya, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla, --hesap)")
 
 
 def main():

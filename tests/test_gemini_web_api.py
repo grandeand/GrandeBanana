@@ -645,6 +645,29 @@ class AskTests(Case):
         self.assert_jar_kept(before)
         self.assertEqual(self.lib.prompts, [])
 
+    def test_files_go_with_the_question_and_get_the_longer_limit(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [30, ("a blue screen, then red", [])]
+        with mock.patch.object(api, "ASK_SECONDS", 0.2), mock.patch.object(api, "ASK_SECONDS_FILES", 0.4):
+            started = time.time()
+            result = asyncio.run(api.ask("acct", "what happens?", "karbon", tries=2, budget=120, files=["/clips/a.mp4"]))
+        self.assert_has(result, ok=True, text="a blue screen, then red", log=["hang", "ok"])
+        self.assertGreaterEqual(time.time() - started, 0.4)
+        self.assertEqual(self.lib.files, [["/clips/a.mp4"]] * 2)
+
+    def test_a_model_that_only_writes_text_takes_no_files(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("İsteğinizi gerçekleştirebilecek şekilde programlanmadım. Ben yalnızca metin oluşturuyorum.", [])]
+        result = asyncio.run(api.ask("acct", "what happens?", "neon", files=["/clips/a.mp4"]))
+        self.assert_has(result, ok=False, bad_model=True, tries=1)
+        self.assertIn("takes no files", result["why"])
+
+    def test_without_files_no_files_are_sent(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("4", [])]
+        self.ask()
+        self.assertEqual(self.lib.files, [None])
+
     def test_no_jar(self):
         self.assert_has(self.ask(), ok=False, need_cookies=True, status="NO_COOKIES")
         self.assertEqual(self.lib.clients, [])

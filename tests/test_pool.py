@@ -276,6 +276,11 @@ class DispatchTests(PoolBase):
         self.assertEqual((code, answer["ok"], answer.get("bad_model")), (1, False, True))
         self.assertIn("no account can answer now", answer["why"])
 
+    def test_files_go_with_the_question_as_absolute_paths(self):
+        code, answer = self.ask("--file", "clip.mp4", "--referans", "/pics/a.jpg", "--model", "hydrogen")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.a.draws[0]["files"], [os.path.abspath("clip.mp4"), "/pics/a.jpg"])
+
     def test_plain_prints_only_the_text(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

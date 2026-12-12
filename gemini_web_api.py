@@ -366,6 +366,7 @@ async def draw(profile, prompt, out, tries, budget, files=(), hang_tries=None):
 # their Turkish display names as aliases); MODEL_ALIASES adds the English spellings people use ("carbon").
 
 ASK_SECONDS = 150  # one attempt's answer; a thinking model takes longer than a drawing
+ASK_SECONDS_FILES = 300  # with files: a video is uploaded and watched first (a 6 s clip took 8-13 s on 12 Dec 2026)
 MODEL_ALIASES = {"carbon": "karbon", "gemini-carbon": "karbon", "gemini-4-carbon": "karbon", "4-carbon": "karbon",
                  "4 carbon": "karbon", "gemini-4-karbon": "karbon", "4-karbon": "karbon", "4 karbon": "karbon",
                  "gemini-4-neon": "neon", "4-neon": "neon", "4 neon": "neon", "hydrogen": "gemini-4-hydrogen",
@@ -379,8 +380,10 @@ def model_name(name):
     return MODEL_ALIASES.get(name.lower(), name)
 
 
-async def ask_attempt(profile, prompt, model, left):
-    """One try at a question: a fresh sign-in, a fresh temporary chat, the text answer within ASK_SECONDS."""
+async def ask_attempt(profile, prompt, model, left, files=()):
+    """One try at a question: a fresh sign-in, a fresh temporary chat, the text answer within ASK_SECONDS. `files`
+    (pictures, videos, sound) go with the question: Karbon and Hydrogen watch and hear a video; Neon answered every
+    file on 12 Dec 2026 with "I only write text", which is told apart here as a model that takes no files."""
     from gemini_webapi.exceptions import TemporarilyBlockedError, UsageLimitExceededError
 
     cookies, rotated = load_jar(profile)
@@ -394,7 +397,9 @@ async def ask_attempt(profile, prompt, model, left):
         kwargs = {"temporary": True}
         if model:
             kwargs["model"] = model
-        limit = min(ASK_SECONDS, max(left - 10, 10))
+        if files:
+            kwargs["files"] = list(files)
+        limit = min(ASK_SECONDS_FILES if files else ASK_SECONDS, max(left - 10, 10))
         try:
             response = await asyncio.wait_for(client.generate_content(prompt, **kwargs), limit)
         except ValueError as exc:  # the library's "Unknown model name: ..., Available registered models: ..."
@@ -413,6 +418,9 @@ async def ask_attempt(profile, prompt, model, left):
             return {"ok": False, "transient": True, "why": text[:160] or "empty answer", "note": text[:40] or "empty"}
         if short and LIMIT.search(text):
             return {"ok": False, "limit": True, "why": text[:160], "note": "limit"}
+        if files and short and TEXT_ONLY.search(text):
+            return {"ok": False, "bad_model": True, "why": f"this model takes no files here (karbon or gemini-4-hydrogen do): {text[:120]}",
+                    "note": "text only"}
         used = ""
         with contextlib.suppress(Exception):
             used = client._resolve_model_by_name(model).model_name if model else ""
@@ -421,7 +429,7 @@ async def ask_attempt(profile, prompt, model, left):
         await sign_out(profile, client, cookies, rotated, signed_in)
 
 
-async def ask(profile, prompt, model="", tries=3, budget=300):
+async def ask(profile, prompt, model="", tries=3, budget=300, files=()):
     """A question answered in text: {"ok": true, "text", "model", "tries", "log"} or the failure, flagged as a
     drawing's is (need_cookies, limit, broken, transient), plus bad_model for a model the account does not have."""
     deadline = time.time() + budget
@@ -437,7 +445,7 @@ async def ask(profile, prompt, model="", tries=3, budget=300):
                 if not log:
                     result = {"ok": False, "why": "no time left"}
                 break
-            result = await ask_attempt(profile, prompt, model, left)
+            result = await ask_attempt(profile, prompt, model, left, files)
             log.append(result.pop("note"))
             if result.get("ok") or result.get("limit") or result.get("need_cookies") or result.get("bad_model"):
                 break
@@ -546,12 +554,13 @@ def main():
         parser.add_argument("--model", default="")
         parser.add_argument("--tries", type=int, default=3)
         parser.add_argument("--budget", type=float, default=300)
+        parser.add_argument("--file", action="append", default=[], help="a picture, video or sound file (repeatable)")
         args = parser.parse_args()
         with open(args.prompt_file, encoding="utf-8") as handle:
             prompt = handle.read()
         signal.signal(signal.SIGTERM, _ended)
         try:
-            result = asyncio.run(ask(args.profile, prompt, args.model, args.tries, args.budget))
+            result = asyncio.run(ask(args.profile, prompt, args.model, args.tries, args.budget, args.file))
         except KeyboardInterrupt:
             result = {"ok": False, "cancelled": True, "why": "called off"}
         except Exception as exc:  # noqa: BLE001

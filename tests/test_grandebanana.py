@@ -751,6 +751,30 @@ class AskTests(Base):
         self.assertTrue(result["login"], result)
         self.assertEqual(self.notices(), ["login"])
 
+    def test_a_video_goes_with_the_question(self):
+        self.write_jar("signed-in-0")
+        folder = os.path.realpath(tempfile.mkdtemp(prefix="gb-clip-"))
+        self.addCleanup(subprocess.run, ["/bin/rm", "-rf", folder], check=False)
+        clip = os.path.join(folder, "clip.mp4")
+        with open(clip, "wb") as handle:
+            handle.write(b"not really a video")
+        self.assertTrue(gb.ask("what happens?", "karbon", files=[clip])["ok"])
+        self.assertEqual(self.api_calls("ask")[0]["files"], [clip])
+
+    def test_a_question_takes_no_settings_jar_or_unknown_file(self):
+        self.write_jar("signed-in-0")
+        for path, said in ((self.path("jar", "acct", "cookies.json"), "an input file must be"),
+                           (self.path("config.json"), "an input file must be"),
+                           (self.path("notes.mp4"), "inside the state folder"),
+                           ("/nowhere/clip.mp4", "file not found on the server machine")):
+            if said == "inside the state folder":
+                with open(path, "wb") as handle:
+                    handle.write(b"x")
+            result = gb.ask("what happens?", "karbon", files=[path])
+            self.assertFalse(result["ok"])
+            self.assertIn(said, result["why"])
+        self.assertEqual(self.api_calls("ask"), [])
+
     def test_an_unknown_model_or_a_limit_is_passed_on(self):
         self.write_jar("signed-in-0")
         self.plan(ask=[{"ok": False, "bad_model": True, "why": "Unknown model name: 'gpt'"},

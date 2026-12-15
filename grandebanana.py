@@ -2512,6 +2512,7 @@ USAGE = ('usage: grandebanana draw "<prompt>" [--ref picture.jpg] [--out file.jp
          '       grandebanana ask "<question>" [--file clip.mp4] [--model karbon] [--account name] [--label project] [--plain]\n'
          "       grandebanana status [--fast | --check] [--account name]\n"
          "       grandebanana login [--account name] [--no-wait] | grandebanana serve\n"
+         "       grandebanana gateway [--port 18830] [--exclude name]   (an OpenAI-compatible API)\n"
          "       (Turkish aliases: ciz, sor, durum, --duz, --dosya, --referans, --cikti, --oran, --etiket, --yol, --hizli, --yokla, --hesap)")
 
 
@@ -2527,6 +2528,9 @@ def main():
         return login(sys.argv[2:])
     if command in ("status", "durum"):
         return status_command(sys.argv[2:])
+    if command == "gateway":  # 15 Dec 2026: the pool behind an OpenAI-compatible API (openai_gateway.py)
+        import openai_gateway
+        return openai_gateway.main(sys.argv[2:], sys.modules[__name__])
     print(USAGE)
     return 2
 

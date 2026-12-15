@@ -495,17 +495,38 @@ class _Streamed:
         self.text = text
 
 
-async def _until_json(client, prompt, kwargs):
-    """12 Dec 2026 (stop_at_json): stream the answer and stop at the close of its JSON object. Karbon keeps a stream
-    open for 186-220 s after the answer is whole; leaving the stream here closes it and frees the account at once.
-    Thinking comes in chunk.thoughts, never in chunk.text, so it cannot be taken for the answer."""
+def watch_complete(client):
+    """A dict whose "done" turns True once a candidate of the answer says it is complete (15 Dec 2026). The library
+    reads that flag (candidate[8][0] == 2) and keeps it to itself; its _parse_candidate sees every candidate first,
+    so a wrapper around it reads the flag too. On a client without it nothing is watched ("done" stays False)."""
+    seen = {"done": False}
+    parse = getattr(client, "_parse_candidate", None)
+    if not callable(parse):
+        return seen
+
+    def parse_and_watch(candidate_data, *args, **kwargs):
+        with contextlib.suppress(Exception):
+            flag = candidate_data[8][0] if isinstance(candidate_data, list) and len(candidate_data) > 8 else None
+            seen["done"] = seen["done"] or flag == 2
+        return parse(candidate_data, *args, **kwargs)
+
+    client._parse_candidate = parse_and_watch
+    return seen
+
+
+async def _until_done(client, prompt, kwargs, json_only=False):
+    """Stream the answer and stop as soon as it is whole: once a candidate says it is complete, or with json_only
+    (stop_at_json, 12 Dec 2026) once its JSON object closes. Karbon kept a stream open 186-220 s after the answer was
+    whole on 12 Dec 2026; leaving the stream here closes it and frees the account at once. Thinking comes in
+    chunk.thoughts, never in chunk.text, so it cannot be taken for the answer."""
     text = ""
+    seen = watch_complete(client)
     stream = client.generate_content_stream(prompt, **kwargs)
     try:
         async for chunk in stream:
             whole = getattr(chunk, "text", "") or ""
             text = whole if len(whole) >= len(text) else text + (getattr(chunk, "text_delta", "") or "")
-            if json_closed(text):
+            if (json_only and json_closed(text)) or (seen["done"] and text.strip()):
                 break
     finally:
         with contextlib.suppress(Exception):
@@ -536,10 +557,7 @@ async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False
         if files:
             kwargs["files"] = list(files)
         try:
-            if stop_at_json:
-                response = await asyncio.wait_for(_until_json(client, prompt, kwargs), limit)
-            else:
-                response = await asyncio.wait_for(client.generate_content(prompt, **kwargs), limit)
+            response = await asyncio.wait_for(_until_done(client, prompt, kwargs, stop_at_json), limit)
         except ValueError as exc:  # the library's "Unknown model name: ..., Available registered models: ..."
             return {"ok": False, "bad_model": True, "why": str(exc)[:300], "note": "unknown model"}
         except UsageLimitExceededError as exc:

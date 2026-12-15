@@ -69,6 +69,8 @@ class FakeLibrary:
         self.registry = {"karbon": "gemini-karbon", "neon": "gemini-neon"}  # what _resolve_model_by_name knows
         self.cache_seen = []  # the library cache files init found in GEMINI_COOKIE_PATH
         self.usage, self.model_list = None, None  # what usage_info and list_models give (None: no such attribute)
+        self.tail = 0  # seconds the stream stays open after the answer says it is complete (Karbon, 12 Dec 2026)
+        self.complete_flag = True  # whether the answer's candidate says it is complete
 
     def modules(self):
         lib = self
@@ -102,6 +104,23 @@ class FakeLibrary:
                 if isinstance(step, BaseException):
                     raise step
                 return types.SimpleNamespace(text=step[0], images=step[1])
+
+            async def generate_content_stream(self, prompt, files=None, temporary=False, model=None):
+                """Like the library's: half the answer, then the whole one (its candidate marked complete), then the
+                stream stays open for lib.tail seconds before it ends."""
+                response = await self.generate_content(prompt, files=files, temporary=temporary, model=model)
+                text = response.text or ""
+                if len(text) > 1:
+                    self._parse_candidate([None] * 8 + [[1]])
+                    yield types.SimpleNamespace(text=text[: len(text) // 2], text_delta=text[: len(text) // 2])
+                self._parse_candidate([None] * 8 + [[2 if lib.complete_flag else 1]])
+                yield types.SimpleNamespace(text=text, text_delta=text[len(text) // 2:] if len(text) > 1 else text)
+                if lib.tail:
+                    await asyncio.sleep(lib.tail)
+                    yield types.SimpleNamespace(text=text, text_delta="")
+
+            def _parse_candidate(self, candidate_data, *args):
+                return None
 
             def _resolve_model_by_name(self, name):
                 return types.SimpleNamespace(model_name=lib.registry[name])
@@ -727,6 +746,18 @@ class AskTests(Case):
         self.assert_has(result, ok=False, tries=0)
         self.assertIn("low, medium or high", result["why"])
         self.assertEqual(self.lib.clients, [])
+
+    def test_the_answer_comes_back_when_it_says_it_is_complete(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers, self.lib.tail = [("İstanbul güzel bir şehir.", [])], 60
+        started = time.time()
+        self.assert_has(self.ask(budget=600), ok=True, text="İstanbul güzel bir şehir.", tries=1)
+        self.assertLess(time.time() - started, 10)
+
+    def test_without_the_complete_flag_the_stream_is_waited_out(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers, self.lib.tail, self.lib.complete_flag = [("dört", [])], 0.3, False
+        self.assert_has(self.ask(), ok=True, text="dört", tries=1)
 
     def test_without_files_no_files_are_sent(self):
         self.write_jar(SIGNED_IN, rotated=time.time())

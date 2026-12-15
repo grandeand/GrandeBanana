@@ -116,6 +116,25 @@ scp server:<path> .
 
 `draw` exits 0 when the picture was drawn, 1 when it was not (the JSON says why), 2 when the server did not answer.
 
+### An OpenAI-compatible gateway
+
+```sh
+grandebanana gateway [--port 18830] [--exclude name,name] [--label openai]
+```
+
+The pool behind the OpenAI Chat Completions API on `http://127.0.0.1:18830/v1`: `GET /v1/models` and
+`POST /v1/chat/completions` (`"stream": true` too), so any tool with an OpenAI-compatible model setting can use the
+accounts' Gemini web models. Each request is one question as `grandebanana ask` puts it (the dispatcher, the line,
+the next account after a refusal). Models: `karbon`, `neon`, `hydrogen`, `otomatik`, each also as `-low`, `-medium`
+or `-high` for the thinking level (`reasoning_effort` too). The messages go to the model as one prompt (instructions,
+the earlier turns as a transcript, the message to answer); tools are not called and sampling settings are ignored.
+Pictures, videos, sound and PDFs come as base64 `data:` URLs (`image_url`, `file` / `input_file` with `file_data`)
+or as a path on the server machine (`file.path`). A `json_object` or `json_schema` response format answers as soon
+as the reply's JSON closes. A stream sends a comment line every 10 s while the model is still silent, then the whole
+answer in one piece. It listens on 127.0.0.1 only, turns away requests from web pages, and wants
+`Authorization: Bearer <key>` when `GRANDEBANANA_GATEWAY_KEY` is set. The answer's `grandebanana` field names the
+account, the model and a fallback, if any.
+
 ### Questions in text
 
 ```sh

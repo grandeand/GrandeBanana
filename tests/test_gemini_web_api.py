@@ -754,6 +754,11 @@ class AskTests(Case):
         self.assert_has(self.ask(budget=600), ok=True, text="İstanbul güzel bir şehir.", tries=1)
         self.assertLess(time.time() - started, 10)
 
+    def test_source_marks_are_left_out_of_the_answer(self):
+        self.write_jar(SIGNED_IN, rotated=time.time())
+        self.lib.answers = [("The sky is blue[cite: 1]. The grass [cite: 1, 2] is green[cite_start].", [])]
+        self.assert_has(self.ask(), ok=True, text="The sky is blue. The grass is green.")
+
     def test_without_the_complete_flag_the_stream_is_waited_out(self):
         self.write_jar(SIGNED_IN, rotated=time.time())
         self.lib.answers, self.lib.tail, self.lib.complete_flag = [("dört", [])], 0.3, False

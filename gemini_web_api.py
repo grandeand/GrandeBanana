@@ -490,6 +490,10 @@ def set_thinking(client, level):
     return True
 
 
+# 15 Dec 2026: the web app leaves its source marks in the text of an answer about a file ("... the sky is blue[cite: 1].")
+CITE = re.compile(r"\s?\[cite(?:_start|_end)?(?::\s*[\d,\s]*)?\]")
+
+
 class _Streamed:
     def __init__(self, text):
         self.text = text
@@ -568,7 +572,7 @@ async def ask_attempt(profile, prompt, model, left, files=(), stop_at_json=False
             return {"ok": False, "broken": True, "why": f"generate: no answer in {int(limit)} s", "note": "hang"}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "broken": True, "why": f"generate: {type(exc).__name__} {str(exc)[:120]}", "note": "error"}
-        text = (response.text or "").strip()
+        text = CITE.sub("", response.text or "").strip()
         short = len(text) <= SHORT_NOTICE
         if not text or (short and ERROR_NOTICE.search(text)):
             return {"ok": False, "transient": True, "why": text[:160] or "empty answer", "note": text[:40] or "empty"}

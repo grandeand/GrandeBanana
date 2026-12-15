@@ -135,6 +135,13 @@ answer in one piece. It listens on 127.0.0.1 only, turns away requests from web 
 `Authorization: Bearer <key>` when `GRANDEBANANA_GATEWAY_KEY` is set. The answer's `grandebanana` field names the
 account, the model and a fallback, if any.
 
+The same gateway also draws and speaks Anthropic: `POST /v1/images/generations` (OpenAI images; `size` such as
+`1024x1792` or `aspect` such as `9:16` for the shape, `images` for reference pictures as data: URLs or paths,
+`b64_json` by default or `"response_format": "url"` for a link this gateway serves) and `POST /v1/messages` (the
+Anthropic Messages API, `"stream": true` too; `thinking.budget_tokens` under 4000 is low, under 16000 medium, more
+high; `x-api-key` takes the key). `GET /v1/credits` lists each account's Gemini credits left in its 5-hour and weekly
+limits, and every answer's `grandebanana` field carries `credits_left` for the account that answered.
+
 ### Questions in text
 
 ```sh

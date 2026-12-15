@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -24,6 +25,7 @@ class FakePool:
         self.pool = [{"name": "a", "port": 1}, {"name": "pro", "port": 2}]
         self.bodies, self.files_seen, self.answers = [], [], []
         self.gate = None  # an Event dispatch waits for, when set
+        self.out = tempfile.mkdtemp(prefix="gb-gw-test-")  # where the fake draws
 
     def module(self):
         fake = self
@@ -34,6 +36,11 @@ class FakePool:
             fake.files_seen.append([os.path.isfile(f) for f in request.get("files") or []])
             if fake.gate:
                 fake.gate.wait(10)
+            if path == "/draw" and not fake.answers:
+                picture = os.path.join(fake.out, "cizim.jpg")
+                with open(picture, "wb") as handle:
+                    handle.write(b"\xff\xd8 fake jpeg")
+                return {"account": "a", "ok": True, "path": picture}, 0
             answer = fake.answers.pop(0) if fake.answers else {"ok": True, "text": "dört", "model": "gemini-karbon"}
             return {"account": "a", **answer}, 0 if answer.get("ok") else 1
 
@@ -50,13 +57,17 @@ class GatewayTests(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         os.environ.pop("GRANDEBANANA_GATEWAY_KEY", None)
+        self.credits = {"a": {"tier": "ULTRA", "left_5h": 47000, "left_week": 930000, "at": "2026-12-15 18:00:00"}}
+        real = gw.account_credits
+        gw.account_credits = lambda name: dict(self.credits.get(name, {}))
+        self.addCleanup(setattr, gw, "account_credits", real)
 
     def call(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
         connection.request(method, path, body=data, headers={"Content-Type": "application/json", **(headers or {})})
         response = connection.getresponse()
-        raw = response.read().decode()
+        raw = response.read().decode(errors="replace")
         connection.close()
         return response.status, raw
 
@@ -189,6 +200,104 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.chat(messages=[{"role": "system", "content": "x"}])[0], 400)
         self.assertEqual(self.call("POST", "/v1/chat/completions", b"not json")[0], 400)
         self.assertEqual(self.call("POST", "/v1/embeddings", {"input": "x"})[0], 404)
+
+    # --- credits
+
+    def test_every_answer_names_the_credits_its_account_has_left(self):
+        _, answer = self.chat()
+        self.assertEqual(answer["grandebanana"]["credits_left"], {"5h": 47000, "week": 930000})
+
+    def test_credits_lists_each_account_of_the_pool_and_a_total(self):
+        status, raw = self.call("GET", "/v1/credits")
+        report = json.loads(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual([a["account"] for a in report["accounts"]], ["a"])
+        self.assertEqual((report["accounts"][0]["left_5h"], report["accounts"][0]["of_5h"]), (47000, 48000))
+        self.assertEqual(report["total"], {"left_5h": 47000, "of_5h": 48000, "left_week": 930000, "of_week": 967680})
+
+    # --- pictures
+
+    def draw(self, **request):
+        status, raw = self.call("POST", "/v1/images/generations", {"prompt": "bir kedi", **request})
+        return status, json.loads(raw)
+
+    def test_a_picture_comes_back_in_base64_with_the_shape_from_its_size(self):
+        status, answer = self.draw(size="1024x1792")
+        self.assertEqual(status, 200)
+        self.assertEqual(base64.b64decode(answer["data"][0]["b64_json"]), b"\xff\xd8 fake jpeg")
+        (body,) = self.fake.bodies
+        self.assertEqual((body["path"], body["prompt"], body["aspect"], body["pool"]), ("/draw", "bir kedi", "9:16", ["a"]))
+        self.assertTrue(answer["grandebanana"]["path"].endswith("cizim.jpg"))
+
+    def test_reference_pictures_go_with_the_drawing_and_a_url_serves_the_picture(self):
+        png = base64.b64encode(b"\x89PNG ref").decode()
+        status, answer = self.draw(aspect="16:9", response_format="url", images=[f"data:image/png;base64,{png}"])
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fake.files_seen, [[True]])
+        self.assertEqual(self.fake.bodies[0]["aspect"], "16:9")
+        url = answer["data"][0]["url"]
+        status, raw = self.call("GET", url.split(str(self.port), 1)[1])
+        self.assertEqual((status, raw), (200, "\ufffd\ufffd fake jpeg"))
+
+    def test_bad_picture_requests(self):
+        self.assertEqual(self.draw(n=2)[0], 400)
+        self.assertEqual(self.draw(size="999x999")[0], 400)
+        self.assertEqual(self.draw(prompt="")[0], 400)
+        self.fake.answers = [{"ok": False, "limit": True, "why": "image limit reached, resting"}]
+        status, answer = self.draw()
+        self.assertEqual((status, answer["error"]["message"]), (429, "image limit reached, resting"))
+
+    # --- Anthropic messages
+
+    def message(self, headers=None, **request):
+        status, raw = self.call("POST", "/v1/messages", {"model": "karbon", "max_tokens": 100,
+                                                         "messages": [{"role": "user", "content": "2+2?"}], **request},
+                                headers=headers)
+        return status, raw
+
+    def test_an_anthropic_message_is_one_question_and_answers_in_its_shape(self):
+        status, raw = self.message(system=[{"type": "text", "text": "Kısa cevap ver."}],
+                                   thinking={"type": "enabled", "budget_tokens": 20000})
+        answer = json.loads(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual((answer["type"], answer["role"], answer["stop_reason"]), ("message", "assistant", "end_turn"))
+        self.assertEqual(answer["content"], [{"type": "text", "text": "dört"}])
+        self.assertIn("input_tokens", answer["usage"])
+        body = self.fake.bodies[0]
+        self.assertEqual((body["model"], body["think"]), ("karbon", "high"))
+        self.assertTrue(body["prompt"].startswith("Kısa cevap ver."))
+
+    def test_an_anthropic_picture_block_reaches_the_pool_as_a_file(self):
+        data = base64.b64encode(b"\x89PNG fake").decode()
+        self.message(messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+            {"type": "text", "text": "ne var?"}]}])
+        self.assertEqual(self.fake.files_seen, [[True]])
+        self.assertEqual(self.fake.bodies[0]["prompt"], "ne var?")
+
+    def test_an_anthropic_stream_sends_its_events_in_order(self):
+        status, raw = self.message(stream=True)
+        names = [line[7:] for line in raw.split("\n") if line.startswith("event: ")]
+        self.assertEqual(status, 200)
+        self.assertEqual(names, ["message_start", "content_block_start", "content_block_delta", "content_block_stop",
+                                 "message_delta", "message_stop"])
+        self.assertIn('"text": "dört"', raw)
+
+    def test_an_anthropic_failure_and_key(self):
+        self.fake.answers = [{"ok": False, "limit": True, "why": "limit"}]
+        status, raw = self.message()
+        self.assertEqual((status, json.loads(raw)["error"]["type"]), (429, "rate_limit_error"))
+        status, raw = self.message(model="claude-x")
+        self.assertEqual((status, json.loads(raw)["type"]), (404, "error"))
+        os.environ["GRANDEBANANA_GATEWAY_KEY"] = "test-key-2"
+        self.addCleanup(os.environ.pop, "GRANDEBANANA_GATEWAY_KEY", None)
+        self.assertEqual(self.message()[0], 401)
+        self.assertEqual(self.message(headers={"x-api-key": "test-key-2"})[0], 200)
+
+    def test_count_tokens(self):
+        status, raw = self.call("POST", "/v1/messages/count_tokens", {"model": "karbon", "messages": [
+            {"role": "user", "content": "merhaba dünya"}]})
+        self.assertEqual((status, json.loads(raw)), (200, {"input_tokens": 3}))
 
 
 if __name__ == "__main__":
